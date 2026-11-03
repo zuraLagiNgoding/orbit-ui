@@ -175,8 +175,12 @@ impl LauncherConfig {
     }
 
     pub fn rename_group(&mut self, group_id: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
         if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
-            g.name = new_name.trim().to_string();
+            g.name = trimmed.to_string();
             save(self);
             true
         } else {

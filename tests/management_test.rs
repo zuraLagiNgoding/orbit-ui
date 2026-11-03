@@ -55,6 +55,11 @@ fn test_config_crud() {
     assert!(cfg.rename_group(&gid, "Office & Tools"));
     assert_eq!(cfg.groups[0].name, "Office & Tools");
 
+    // 4b. Reject empty or whitespace rename (preserves existing name)
+    assert!(!cfg.rename_group(&gid, ""));
+    assert!(!cfg.rename_group(&gid, "   "));
+    assert_eq!(cfg.groups[0].name, "Office & Tools");
+
     // 5. Delete group -> ensure apps inside are NOT deleted, but returned to main screen!
     assert!(cfg.delete_group(&gid));
     assert_eq!(cfg.groups.len(), 0);

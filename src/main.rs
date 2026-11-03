@@ -321,9 +321,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let gid = ui.get_modal_group_id().to_string();
             let name_str = new_name.to_string();
             let mut cfg = cfg_clone.lock().unwrap();
-            cfg.rename_group(&gid, &name_str);
-            ui.set_modal_group_name(name_str.into());
-            refresh_grid_model(&ui, &cfg);
+            if cfg.rename_group(&gid, &name_str) {
+                ui.set_modal_group_name(name_str.trim().into());
+                refresh_grid_model(&ui, &cfg);
+            }
         });
     }
 

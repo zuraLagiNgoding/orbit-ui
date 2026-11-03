@@ -1,20 +1,15 @@
-// iPadOS-inspired transparent home screen launcher.
-//
-// Refined Interaction Model:
-// - Direct Edit Mode toggle via centered navbar Edit button.
-// - Full drag-and-drop organization (home screen reordering, grouping, modal drag-extraction).
-// - Remove item badges (✕) strictly layered on top with dedicated TouchAreas.
-// - Immediate drag activation upon 8px movement or 380ms hold in Edit Mode.
-// - Modal app extraction by dragging outside group modal container onto home grid.
-// - Centered navbar with aligned PillButtons.
+// -------------------------------------------------------------
+// Desktop Grid Launcher UI Specification
+// Built with Slint - iPadOS-inspired Floating Acrylic Grid
+// -------------------------------------------------------------
 
 export struct GridItem {
     id: string,
     name: string,
-    is_group: bool,
     icon: image,
     full_bleed: bool,
-    // Group preview icons (up to 4 miniature icons)
+    is_group: bool,
+    // Group preview icons (up to 4 thumbnails for 2x2 grid inside folder)
     preview1: image,
     preview2: image,
     preview3: image,
@@ -98,10 +93,8 @@ component AppTile inherits Rectangle {
     in property <bool> is-drag-hover: false;
     in property <bool> is-group-target: false;
     in property <bool> edit-mode: false;
+    in property <bool> launching: false;
 
-    callback activated();
-
-    property <bool> launching: false;
     property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : (root.launching ? 0.90 : 1.0));
     animate scale { duration: 180ms; easing: ease-out-quad; }
 
@@ -157,25 +150,6 @@ component AppTile inherits Rectangle {
         horizontal-alignment: center;
         overflow: elide;
     }
-
-    // Normal click TouchArea (active only outside Edit Mode)
-    if !root.edit-mode : TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.launching = true;
-            reset.running = true;
-            root.activated();
-        }
-    }
-
-    reset := Timer {
-        interval: 400ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            root.launching = false;
-        }
-    }
 }
 
 // -------------------------------------------------------------
@@ -188,8 +162,6 @@ component GroupTile inherits Rectangle {
     in property <bool> is-drag-hover: false;
     in property <bool> is-group-target: false;
     in property <bool> edit-mode: false;
-
-    callback activated();
 
     property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : 1.0);
     animate scale { duration: 180ms; easing: ease-out-quad; }
@@ -321,14 +293,6 @@ component GroupTile inherits Rectangle {
         horizontal-alignment: center;
         overflow: elide;
     }
-
-    // Normal click TouchArea (active only outside Edit Mode)
-    if !root.edit-mode : TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.activated();
-        }
-    }
 }
 
 // -------------------------------------------------------------
@@ -339,10 +303,8 @@ component ModalAppTile inherits Rectangle {
     in property <length> icon-size: 76px;
     in property <bool> is-dragged: false;
     in property <bool> edit-mode: false;
+    in property <bool> launching: false;
 
-    callback activated();
-
-    property <bool> launching: false;
     property <float> scale: root.launching ? 0.90 : 1.0;
     animate scale { duration: 180ms; easing: ease-out-quad; }
 
@@ -384,25 +346,6 @@ component ModalAppTile inherits Rectangle {
         horizontal-alignment: center;
         overflow: elide;
     }
-
-    // Normal click TouchArea inside modal (active outside Edit Mode)
-    if !root.edit-mode : TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.launching = true;
-            reset.running = true;
-            root.activated();
-        }
-    }
-
-    reset := Timer {
-        interval: 380ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            root.launching = false;
-        }
-    }
 }
 
 // -------------------------------------------------------------
@@ -436,6 +379,15 @@ export component LauncherWindow inherits Window {
     property <int> pending-index: -1;
     property <length> press-start-x: 0px;
     property <length> press-start-y: 0px;
+    property <bool> is-scrolling: false;
+    property <int> launching-index: -1;
+
+    // Visual Drop Insertion Indicator (Neon Blue Insertion Bar)
+    property <bool> drop-indicator-visible: false;
+    property <length> drop-indicator-x: 0px;
+    property <length> drop-indicator-y: 0px;
+    property <length> drop-indicator-h: 110px;
+    property <int> drop-slot: -1;
 
     // Drag-and-Drop State (Group Modal App Extraction / Reordering)
     property <bool> is-modal-dragging: false;
@@ -449,6 +401,8 @@ export component LauncherWindow inherits Window {
     property <int> modal-pending-index: -1;
     property <length> modal-press-start-x: 0px;
     property <length> modal-press-start-y: 0px;
+    property <bool> modal-is-scrolling: false;
+    property <int> modal-launching-index: -1;
 
     // Callbacks to Rust backend
     callback launch-app(string);
@@ -487,10 +441,18 @@ export component LauncherWindow inherits Window {
     key-handler := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape) {
+                // 1. Cancel renaming if in rename mode
+                if (root.modal-renaming) {
+                    root.modal-edit-name = root.modal-group-name;
+                    root.modal-renaming = false;
+                    return accept;
+                }
+                // 2. Close modal if modal is open
                 if (root.modal-open) {
                     root.close-modal();
                     return accept;
                 }
+                // 3. Exit edit mode
                 if (root.edit-mode) {
                     root.edit-mode = false;
                     root.toggle-edit-mode();
@@ -501,13 +463,13 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // Main Grid Drag Activation Timer (380ms hold delay fallback)
+    // Main Grid Drag Activation Timer (380ms hold delay)
     drag-timer := Timer {
         interval: 380ms;
         running: false;
         triggered => {
             self.running = false;
-            if (root.edit-mode && root.drag-hold-pending && root.pending-index >= 0 && root.pending-index < root.items.length) {
+            if (root.drag-hold-pending && !root.is-scrolling && root.pending-index >= 0 && root.pending-index < root.items.length) {
                 root.is-dragging = true;
                 root.drag-source-index = root.pending-index;
                 root.drag-hold-pending = false;
@@ -515,17 +477,28 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // Modal Drag Activation Timer (380ms hold delay fallback)
+    // Modal Drag Activation Timer (380ms hold delay)
     modal-drag-timer := Timer {
         interval: 380ms;
         running: false;
         triggered => {
             self.running = false;
-            if (root.edit-mode && root.modal-drag-hold-pending && root.modal-pending-index >= 0 && root.modal-pending-index < root.modal-apps.length) {
+            if (root.modal-drag-hold-pending && !root.modal-is-scrolling && root.modal-pending-index >= 0 && root.modal-pending-index < root.modal-apps.length) {
                 root.is-modal-dragging = true;
                 root.modal-drag-source-index = root.modal-pending-index;
                 root.modal-drag-hold-pending = false;
             }
+        }
+    }
+
+    // Click launch animation reset
+    launch-reset := Timer {
+        interval: 380ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.launching-index = -1;
+            root.modal-launching-index = -1;
         }
     }
 
@@ -554,9 +527,7 @@ export component LauncherWindow inherits Window {
                 is-drag-source: root.is-dragging && root.drag-source-index == i;
                 is-drag-hover: (root.is-dragging && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
                 is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
-                activated => {
-                    root.launch-app(item.id);
-                }
+                launching: root.launching-index == i;
             }
 
             if item.is-group : GroupTile {
@@ -568,20 +539,19 @@ export component LauncherWindow inherits Window {
                 is-drag-source: root.is-dragging && root.drag-source-index == i;
                 is-drag-hover: (root.is-dragging && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
                 is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
-                activated => {
-                    root.open-group(item.id);
-                }
             }
 
-            // 2. Drag & Drop sensor (active only in Edit Mode)
-            if root.edit-mode : TouchArea {
+            // 2. Drag & Drop / Click Sensor (Active in BOTH Normal Mode and Edit Mode)
+            cell-touch := TouchArea {
                 width: parent.width;
                 height: parent.height;
+                mouse-cursor: root.edit-mode ? default : pointer;
 
                 pointer-event(event) => {
                     if (event.button == PointerEventButton.left) {
                         if (event.kind == PointerEventKind.down) {
                             root.drag-hold-pending = true;
+                            root.is-scrolling = false;
                             root.pending-index = i;
                             root.press-start-x = parent.x + self.mouse-x;
                             root.press-start-y = parent.y + self.mouse-y;
@@ -590,25 +560,46 @@ export component LauncherWindow inherits Window {
                             drag-timer.running = true;
                         } else if (event.kind == PointerEventKind.up) {
                             drag-timer.running = false;
-                            root.drag-hold-pending = false;
                             if (root.is-dragging) {
                                 let src-idx = root.drag-source-index;
-                                let tgt-idx = root.drag-target-index;
-                                if (tgt-idx >= 0 && tgt-idx < root.items.length && tgt-idx != src-idx) {
+                                if (root.drag-onto-item && root.drag-target-index >= 0 && root.drag-target-index < root.items.length) {
+                                    let tgt-idx = root.drag-target-index;
                                     let src-item = root.items[src-idx];
                                     let tgt-item = root.items[tgt-idx];
                                     if (tgt-item.is-group && !src-item.is-group) {
                                         root.drop-app-on-group(src-item.id, tgt-item.id);
-                                    } else if (!tgt-item.is-group && !src-item.is-group && root.drag-onto-item) {
+                                    } else if (!tgt-item.is-group && !src-item.is-group) {
                                         root.drop-app-on-app(src-item.id, tgt-item.id);
-                                    } else {
-                                        root.reorder-items(src-idx, tgt-idx);
+                                    }
+                                } else if (root.drop-indicator-visible && root.drop-slot >= 0) {
+                                    let slot = root.drop-slot;
+                                    let target-pos = (slot > src-idx) ? (slot - 1) : slot;
+                                    if (target-pos >= 0 && target-pos < root.items.length && target-pos != src-idx) {
+                                        root.reorder-items(src-idx, target-pos);
                                     }
                                 }
                                 root.is-dragging = false;
                                 root.drag-source-index = -1;
                                 root.drag-target-index = -1;
                                 root.drag-onto-item = false;
+                                root.drop-indicator-visible = false;
+                                root.drag-hold-pending = false;
+                                root.is-scrolling = false;
+                            } else if (root.is-scrolling) {
+                                root.is-scrolling = false;
+                                root.drag-hold-pending = false;
+                            } else if (root.drag-hold-pending) {
+                                root.drag-hold-pending = false;
+                                // Normal clean click
+                                if (!root.edit-mode) {
+                                    if (item.is-group) {
+                                        root.open-group(item.id);
+                                    } else {
+                                        root.launching-index = i;
+                                        launch-reset.running = true;
+                                        root.launch-app(item.id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -618,15 +609,24 @@ export component LauncherWindow inherits Window {
                     let cur-x = parent.x + self.mouse-x;
                     let cur-y = parent.y + self.mouse-y;
 
-                    // If user moves pointer while holding in Edit Mode: activate drag immediately!
                     if (root.drag-hold-pending) {
                         let dx = Math.abs(cur-x - root.press-start-x);
                         let dy = Math.abs(cur-y - root.press-start-y);
-                        if (dx > 8px || dy > 8px) {
-                            drag-timer.running = false;
-                            root.drag-hold-pending = false;
-                            root.is-dragging = true;
-                            root.drag-source-index = root.pending-index;
+                        if (root.edit-mode) {
+                            // In Edit Mode: movement > 8px engages drag immediately
+                            if (dx > 8px || dy > 8px) {
+                                drag-timer.running = false;
+                                root.drag-hold-pending = false;
+                                root.is-dragging = true;
+                                root.drag-source-index = root.pending-index;
+                            }
+                        } else {
+                            // In Normal Mode: movement > 10px before hold delay indicates scrolling
+                            if (dx > 10px || dy > 10px) {
+                                drag-timer.running = false;
+                                root.drag-hold-pending = false;
+                                root.is-scrolling = true;
+                            }
                         }
                     }
 
@@ -634,29 +634,72 @@ export component LauncherWindow inherits Window {
                         root.drag-x = cur-x;
                         root.drag-y = cur-y;
 
-                        // Calculate grid cell under cursor
-                        let raw-col = Math.floor((cur-x - root.grid-left + (root.cell-width + root.h-gap) / 2) / (root.cell-width + root.h-gap));
-                        let raw-row = Math.floor((cur-y - root.top-margin + (root.cell-height + root.v-gap) / 2) / (root.cell-height + root.v-gap));
-                        let col = Math.max(0, Math.min(root.columns - 1, raw-col));
-                        let row = Math.max(0, raw-row);
-                        let target-idx = row * root.columns + col;
+                        // Calculate nearest grid cell
+                        let pitch-x = root.cell-width + root.h-gap;
+                        let pitch-y = root.cell-height + root.v-gap;
+                        let raw-col = Math.floor((cur-x - root.grid-left + pitch-x / 2) / pitch-x);
+                        let raw-row = Math.floor((cur-y - root.top-margin + pitch-y / 2) / pitch-y);
+                        let col-clamped = Math.max(0, Math.min(root.columns - 1, raw-col));
+                        let row-clamped = Math.max(0, raw-row);
+                        let raw-cell-idx = row-clamped * root.columns + col-clamped;
+                        let cell-idx = Math.min(Math.max(0, root.items.length - 1), raw-cell-idx);
+                        let col = Math.mod(cell-idx, root.columns);
+                        let row = Math.floor(cell-idx / root.columns);
 
-                        if (target-idx >= 0 && target-idx < root.items.length) {
-                            root.drag-target-index = target-idx;
-                            let target-cell-x = root.grid-left + col * (root.cell-width + root.h-gap) + root.cell-width / 2;
-                            let target-cell-y = root.top-margin + row * (root.cell-height + root.v-gap) + root.icon-size / 2;
-                            let dist-x = Math.abs(cur-x - target-cell-x);
-                            let dist-y = Math.abs(cur-y - target-cell-y);
-                            root.drag-onto-item = (dist-x < 38px && dist-y < 38px);
+                        let cell-x = root.grid-left + col * pitch-x;
+                        let cell-y = root.top-margin + row * pitch-y;
+                        let cell-center-x = cell-x + root.cell-width / 2;
+                        let cell-center-y = cell-y + root.icon-size / 2;
+                        let dist-x = Math.abs(cur-x - cell-center-x);
+                        let dist-y = Math.abs(cur-y - cell-center-y);
+
+                        // Check grouping candidate (hovering near center of another item)
+                        let src-idx = root.drag-source-index;
+                        if (cell-idx >= 0 && cell-idx < root.items.length && cell-idx != src-idx && dist-x < 34px && dist-y < 34px) {
+                            let tgt-item = root.items[cell-idx];
+                            let src-item = root.items[src-idx];
+                            if (tgt-item.is-group || (!src-item.is-group && !tgt-item.is-group)) {
+                                root.drag-target-index = cell-idx;
+                                root.drag-onto-item = true;
+                                root.drop-indicator-visible = false;
+                            } else {
+                                root.drag-onto-item = false;
+                            }
                         } else {
-                            root.drag-target-index = -1;
                             root.drag-onto-item = false;
+                        }
+
+                        // If not grouping, display drop insertion line
+                        if (!root.drag-onto-item && cell-idx >= 0 && cell-idx < root.items.length) {
+                            root.drag-target-index = cell-idx;
+                            if (cur-x < cell-center-x) {
+                                // Before cell-idx
+                                root.drop-slot = cell-idx;
+                                if (col == 0) {
+                                    root.drop-indicator-x = cell-x - 6px;
+                                } else {
+                                    root.drop-indicator-x = cell-x - (root.h-gap / 2) - 2px;
+                                }
+                            } else {
+                                // After cell-idx
+                                root.drop-slot = cell-idx + 1;
+                                if (col == root.columns - 1) {
+                                    root.drop-indicator-x = cell-x + root.cell-width + 2px;
+                                } else {
+                                    root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
+                                }
+                            }
+                            root.drop-indicator-y = cell-y + 4px;
+                            root.drop-indicator-h = root.cell-height - 8px;
+                            root.drop-indicator-visible = true;
+                        } else if (!root.drag-onto-item) {
+                            root.drop-indicator-visible = false;
                         }
                     }
                 }
             }
 
-            // 3. REMOVAL BADGE (Rendered strictly ON TOP of the drag sensor!)
+            // 3. REMOVAL BADGE (Rendered strictly ON TOP of the touch sensor!)
             if root.edit-mode : Rectangle {
                 x: parent.width - 28px;
                 y: 0px;
@@ -684,29 +727,62 @@ export component LauncherWindow inherits Window {
                 }
             }
         }
+
+        // Visual Drop Insertion Indicator (Neon Sky-Blue Bar with rounded terminal caps)
+        if root.drop-indicator-visible : Rectangle {
+            x: root.drop-indicator-x;
+            y: root.drop-indicator-y;
+            width: 4px;
+            height: root.drop-indicator-h;
+            border-radius: 2px;
+            background: #38bdf8;
+            opacity: 0.95;
+            drop-shadow-color: #38bdf899;
+            drop-shadow-blur: 8px;
+
+            animate x { duration: 100ms; easing: ease-out; }
+            animate y { duration: 100ms; easing: ease-out; }
+
+            // Top terminal dot
+            Rectangle {
+                x: -2px;
+                y: -2px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: #38bdf8;
+            }
+
+            // Bottom terminal dot
+            Rectangle {
+                x: -2px;
+                y: parent.height - 6px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: #38bdf8;
+            }
+        }
     }
 
     // ---------------------------------------------------------
-    // Top Control Bar (Navbar perfectly centered)
+    // Top Control Bar (Navbar centered horizontally and vertically)
     // ---------------------------------------------------------
     control-bar := Rectangle {
         x: (root.width - self.width) / 2;
-        y: 18px;
-        width: 334px;
+        y: 20px;
+        width: 320px;
         height: 44px;
         border-radius: 22px;
-        background: #14172066;
+        background: #1e222edd;
         border-width: 1px;
         border-color: #ffffff28;
 
-        // Horizontally and Vertically centered layout
         HorizontalLayout {
             y: (parent.height - 32px) / 2;
             height: 32px;
-            padding-left: 8px;
-            padding-right: 8px;
-            spacing: 6px;
             alignment: center;
+            spacing: 8px;
 
             // Add App Button
             PillButton {
@@ -726,7 +802,7 @@ export component LauncherWindow inherits Window {
                 clicked => { root.add-app-to-group-clicked(""); }
             }
 
-            // Edit / Done Button (Restored!)
+            // Edit / Done Button
             PillButton {
                 icon: root.edit-mode ? @image-url("../assets/icons/check.svg") : @image-url("../assets/icons/pencil.svg");
                 text: root.edit-mode ? "Done" : "Edit";
@@ -752,8 +828,22 @@ export component LauncherWindow inherits Window {
         // Dismiss when clicking outside modal container
         modal-backdrop-touch := TouchArea {
             clicked => {
-                if (!root.is-modal-dragging) {
-                    root.close-modal();
+                let mx = self.mouse-x;
+                let my = self.mouse-y;
+                let inside-box = (mx >= modal-box.x && mx <= modal-box.x + modal-box.width &&
+                                  my >= modal-box.y && my <= modal-box.y + modal-box.height);
+                if (!inside-box && !root.is-modal-dragging) {
+                    if (root.modal-renaming) {
+                        let trimmed = root.modal-edit-name;
+                        if (trimmed != "") {
+                            root.rename-active-group(trimmed);
+                        } else {
+                            root.modal-edit-name = root.modal-group-name;
+                        }
+                        root.modal-renaming = false;
+                    } else {
+                        root.close-modal();
+                    }
                 }
             }
         }
@@ -772,6 +862,23 @@ export component LauncherWindow inherits Window {
             border-width: 1.5px;
             border-color: #ffffff38;
 
+            // Absorb pointer clicks on empty space in modal-box
+            modal-absorb-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    if (root.modal-renaming) {
+                        let trimmed = root.modal-edit-name;
+                        if (trimmed != "") {
+                            root.rename-active-group(trimmed);
+                        } else {
+                            root.modal-edit-name = root.modal-group-name;
+                        }
+                        root.modal-renaming = false;
+                    }
+                }
+            }
+
             VerticalLayout {
                 padding-top: 24px;
                 padding-bottom: 24px;
@@ -779,7 +886,7 @@ export component LauncherWindow inherits Window {
                 padding-right: 28px;
                 spacing: 16px;
 
-                // Header Row: Group Name + Action Buttons + Close
+                // Header Row: Group Name / Rename + Action Buttons + Close
                 HorizontalLayout {
                     alignment: space-between;
 
@@ -788,49 +895,140 @@ export component LauncherWindow inherits Window {
                         spacing: 8px;
                         alignment: start;
 
-                        if !root.modal-renaming : Text {
-                            text: root.modal-group-name;
-                            color: #ffffff;
-                            font-size: 22px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
+                        if !root.modal-renaming : HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
 
-                        if root.modal-renaming : TextInput {
-                            text <=> root.modal-edit-name;
-                            color: #ffffff;
-                            font-size: 20px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            accepted => {
-                                root.rename-active-group(root.modal-edit-name);
-                                root.modal-renaming = false;
+                            Text {
+                                text: root.modal-group-name;
+                                color: #ffffff;
+                                font-size: 22px;
+                                font-weight: 700;
+                                vertical-alignment: center;
                             }
-                        }
 
-                        // Rename icon button
-                        Rectangle {
-                            width: 28px;
-                            height: 28px;
-                            border-radius: 14px;
-                            background: rename-touch.has-hover ? #ffffff2e : transparent;
-                            Image {
-                                source: @image-url("../assets/icons/pencil.svg");
-                                width: 14px;
-                                height: 14px;
-                                image-fit: contain;
-                                x: (parent.width - self.width) / 2;
+                            // Rename pencil icon button
+                            Rectangle {
+                                width: 30px;
+                                height: 30px;
                                 y: (parent.height - self.height) / 2;
-                            }
-                            rename-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    if (root.modal-renaming) {
-                                        root.rename-active-group(root.modal-edit-name);
-                                        root.modal-renaming = false;
-                                    } else {
+                                border-radius: 15px;
+                                background: rename-touch.has-hover ? #ffffff2e : #ffffff14;
+                                border-width: 1px;
+                                border-color: rename-touch.has-hover ? #ffffff55 : transparent;
+                                animate background { duration: 120ms; }
+
+                                Image {
+                                    source: @image-url("../assets/icons/pencil.svg");
+                                    width: 14px;
+                                    height: 14px;
+                                    image-fit: contain;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                rename-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
                                         root.modal-edit-name = root.modal-group-name;
                                         root.modal-renaming = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.modal-renaming : HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            // Distinct editable text input with clear focus ring
+                            Rectangle {
+                                height: 36px;
+                                background: #0f172aee;
+                                border-width: 2px;
+                                border-color: #38bdf8;
+                                border-radius: 8px;
+                                clip: true;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    alignment: center;
+
+                                    rename-input := TextInput {
+                                        width: 180px;
+                                        text <=> root.modal-edit-name;
+                                        color: #ffffff;
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        accepted => {
+                                            let trimmed = root.modal-edit-name;
+                                            if (trimmed != "") {
+                                                root.rename-active-group(trimmed);
+                                            } else {
+                                                root.modal-edit-name = root.modal-group-name;
+                                            }
+                                            root.modal-renaming = false;
+                                        }
+                                    }
+
+                                    // Confirm Button (Green Checkmark)
+                                    Rectangle {
+                                        width: 26px;
+                                        height: 26px;
+                                        border-radius: 5px;
+                                        background: confirm-touch.has-hover ? #22c55e : #22c55ecc;
+                                        animate background { duration: 100ms; }
+
+                                        Image {
+                                            source: @image-url("../assets/icons/check.svg");
+                                            width: 13px;
+                                            height: 13px;
+                                            image-fit: contain;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+
+                                        confirm-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                let trimmed = root.modal-edit-name;
+                                                if (trimmed != "") {
+                                                    root.rename-active-group(trimmed);
+                                                } else {
+                                                    root.modal-edit-name = root.modal-group-name;
+                                                }
+                                                root.modal-renaming = false;
+                                            }
+                                        }
+                                    }
+
+                                    // Cancel Button (Red X)
+                                    Rectangle {
+                                        width: 26px;
+                                        height: 26px;
+                                        border-radius: 5px;
+                                        background: cancel-touch.has-hover ? #ef4444 : #ef444499;
+                                        animate background { duration: 100ms; }
+
+                                        Image {
+                                            source: @image-url("../assets/icons/x.svg");
+                                            width: 11px;
+                                            height: 11px;
+                                            image-fit: contain;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+
+                                        cancel-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.modal-edit-name = root.modal-group-name;
+                                                root.modal-renaming = false;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -901,6 +1099,23 @@ export component LauncherWindow inherits Window {
                     property <int> m-rows: Math.ceil(root.modal-apps.length / self.modal-cols);
                     viewport-height: Math.max(self.height, self.m-rows * self.m-cell-h + 20px);
 
+                    // Absorb clicks on empty space in modal flickable
+                    TouchArea {
+                        width: parent.viewport-width;
+                        height: parent.viewport-height;
+                        clicked => {
+                            if (root.modal-renaming) {
+                                let trimmed = root.modal-edit-name;
+                                if (trimmed != "") {
+                                    root.rename-active-group(trimmed);
+                                } else {
+                                    root.modal-edit-name = root.modal-group-name;
+                                }
+                                root.modal-renaming = false;
+                            }
+                        }
+                    }
+
                     for mapp[idx] in root.modal-apps: Rectangle {
                         x: Math.mod(idx, modal-flickable.modal-cols) * modal-flickable.m-cell-w + 8px;
                         y: Math.floor(idx / modal-flickable.modal-cols) * modal-flickable.m-cell-h + 8px;
@@ -914,21 +1129,20 @@ export component LauncherWindow inherits Window {
                             app: mapp;
                             edit-mode: root.edit-mode;
                             is-dragged: root.is-modal-dragging && root.modal-drag-source-index == idx;
-                            activated => {
-                                root.launch-app(mapp.id);
-                                root.close-modal();
-                            }
+                            launching: root.modal-launching-index == idx;
                         }
 
-                        // 2. Drag Sensor inside modal (active in Edit Mode to extract or reorder)
-                        if root.edit-mode : TouchArea {
+                        // 2. Drag & Drop / Click Sensor inside modal (Active in BOTH Normal Mode and Edit Mode)
+                        modal-cell-touch := TouchArea {
                             width: parent.width;
                             height: parent.height;
+                            mouse-cursor: root.edit-mode ? default : pointer;
 
                             pointer-event(event) => {
                                 if (event.button == PointerEventButton.left) {
                                     if (event.kind == PointerEventKind.down) {
                                         root.modal-drag-hold-pending = true;
+                                        root.modal-is-scrolling = false;
                                         root.modal-pending-index = idx;
                                         let abs-x = modal-box.x + 28px + parent.x + self.mouse-x;
                                         let abs-y = modal-box.y + 24px + 56px + parent.y + self.mouse-y;
@@ -939,7 +1153,6 @@ export component LauncherWindow inherits Window {
                                         modal-drag-timer.running = true;
                                     } else if (event.kind == PointerEventKind.up) {
                                         modal-drag-timer.running = false;
-                                        root.modal-drag-hold-pending = false;
                                         if (root.is-modal-dragging) {
                                             let src-idx = root.modal-drag-source-index;
                                             if (src-idx >= 0 && src-idx < root.modal-apps.length) {
@@ -957,6 +1170,20 @@ export component LauncherWindow inherits Window {
                                             root.modal-drag-outside = false;
                                             root.modal-drag-target-home-index = -1;
                                             root.modal-drag-target-modal-index = -1;
+                                            root.drop-indicator-visible = false;
+                                            root.modal-drag-hold-pending = false;
+                                            root.modal-is-scrolling = false;
+                                        } else if (root.modal-is-scrolling) {
+                                            root.modal-is-scrolling = false;
+                                            root.modal-drag-hold-pending = false;
+                                        } else if (root.modal-drag-hold-pending) {
+                                            root.modal-drag-hold-pending = false;
+                                            // Normal clean click on modal app: launch without closing modal!
+                                            if (!root.edit-mode) {
+                                                root.modal-launching-index = idx;
+                                                launch-reset.running = true;
+                                                root.launch-app(mapp.id);
+                                            }
                                         }
                                     }
                                 }
@@ -966,15 +1193,24 @@ export component LauncherWindow inherits Window {
                                 let abs-x = modal-box.x + 28px + parent.x + self.mouse-x;
                                 let abs-y = modal-box.y + 24px + 56px + parent.y + self.mouse-y;
 
-                                // Activate immediately on 8px movement!
                                 if (root.modal-drag-hold-pending) {
                                     let dx = Math.abs(abs-x - root.modal-press-start-x);
                                     let dy = Math.abs(abs-y - root.modal-press-start-y);
-                                    if (dx > 8px || dy > 8px) {
-                                        modal-drag-timer.running = false;
-                                        root.modal-drag-hold-pending = false;
-                                        root.is-modal-dragging = true;
-                                        root.modal-drag-source-index = root.modal-pending-index;
+                                    if (root.edit-mode) {
+                                        // Edit mode: movement > 8px engages drag immediately
+                                        if (dx > 8px || dy > 8px) {
+                                            modal-drag-timer.running = false;
+                                            root.modal-drag-hold-pending = false;
+                                            root.is-modal-dragging = true;
+                                            root.modal-drag-source-index = root.modal-pending-index;
+                                        }
+                                    } else {
+                                        // Normal mode: movement > 10px before delay indicates scrolling
+                                        if (dx > 10px || dy > 10px) {
+                                            modal-drag-timer.running = false;
+                                            root.modal-drag-hold-pending = false;
+                                            root.modal-is-scrolling = true;
+                                        }
                                     }
                                 }
 
@@ -987,16 +1223,44 @@ export component LauncherWindow inherits Window {
                                     root.modal-drag-outside = is-outside;
 
                                     if (is-outside) {
-                                        // Calculate home screen grid slot
-                                        let raw-col = Math.floor((abs-x - root.grid-left + (root.cell-width + root.h-gap) / 2) / (root.cell-width + root.h-gap));
-                                        let raw-row = Math.floor((abs-y - root.top-margin + (root.cell-height + root.v-gap) / 2) / (root.cell-height + root.v-gap));
-                                        let col = Math.max(0, Math.min(root.columns - 1, raw-col));
-                                        let row = Math.max(0, raw-row);
-                                        let h-idx = row * root.columns + col;
-                                        root.modal-drag-target-home-index = Math.max(0, Math.min(root.items.length, h-idx));
+                                        // Calculate home screen insertion slot and visual line
+                                        let pitch-x = root.cell-width + root.h-gap;
+                                        let pitch-y = root.cell-height + root.v-gap;
+                                        let raw-col = Math.floor((abs-x - root.grid-left + pitch-x / 2) / pitch-x);
+                                        let raw-row = Math.floor((abs-y - root.top-margin + pitch-y / 2) / pitch-y);
+                                        let col-clamped = Math.max(0, Math.min(root.columns - 1, raw-col));
+                                        let row-clamped = Math.max(0, raw-row);
+                                        let raw-cell-idx = row-clamped * root.columns + col-clamped;
+                                        let cell-idx = Math.min(Math.max(0, root.items.length - 1), raw-cell-idx);
+                                        let col = Math.mod(cell-idx, root.columns);
+                                        let row = Math.floor(cell-idx / root.columns);
+
+                                        let cell-x = root.grid-left + col * pitch-x;
+                                        let cell-y = root.top-margin + row * pitch-y;
+                                        let cell-center-x = cell-x + root.cell-width / 2;
+
+                                        if (abs-x < cell-center-x) {
+                                            root.modal-drag-target-home-index = cell-idx;
+                                            if (col == 0) {
+                                                root.drop-indicator-x = cell-x - 6px;
+                                            } else {
+                                                root.drop-indicator-x = cell-x - (root.h-gap / 2) - 2px;
+                                            }
+                                        } else {
+                                            root.modal-drag-target-home-index = cell-idx + 1;
+                                            if (col == root.columns - 1) {
+                                                root.drop-indicator-x = cell-x + root.cell-width + 2px;
+                                            } else {
+                                                root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
+                                            }
+                                        }
+                                        root.drop-indicator-y = cell-y + 4px;
+                                        root.drop-indicator-h = root.cell-height - 8px;
+                                        root.drop-indicator-visible = true;
                                         root.modal-drag-target-modal-index = -1;
                                     } else {
-                                        // Calculate inner modal slot for reordering
+                                        // Reorder within group modal
+                                        root.drop-indicator-visible = false;
                                         let rel-modal-x = abs-x - (modal-box.x + 28px + 8px);
                                         let rel-modal-y = abs-y - (modal-box.y + 80px + 8px);
                                         let m-col = Math.floor(rel-modal-x / modal-flickable.m-cell-w);
@@ -1013,21 +1277,21 @@ export component LauncherWindow inherits Window {
                             }
                         }
 
-                        // 3. REMOVAL / EXTRACT BADGE (Rendered strictly ON TOP of modal drag sensor!)
+                        // 3. REMOVAL BADGE inside modal (Rendered strictly ON TOP of touch sensor)
                         if root.edit-mode : Rectangle {
                             x: parent.width - 24px;
                             y: 0px;
                             width: 24px;
                             height: 24px;
                             border-radius: 12px;
-                            background: #e74c3cee;
+                            background: #e03838;
                             border-width: 1.5px;
                             border-color: #ffffff;
 
                             Image {
                                 source: @image-url("../assets/icons/x.svg");
-                                width: 11px;
-                                height: 11px;
+                                width: 10px;
+                                height: 10px;
                                 image-fit: contain;
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
