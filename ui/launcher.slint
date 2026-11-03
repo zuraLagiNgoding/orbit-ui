@@ -1,0 +1,137 @@
+// iPadOS-inspired transparent home screen.
+//
+// The window itself paints NOTHING behind the grid: no image, no colour, no
+// gradient, no blur. Whatever the desktop shows (including Wallpaper Engine
+// live animated wallpapers) stays 100% visible through the per-pixel-alpha
+// surface.
+
+export struct AppEntry {
+    id: string,
+    name: string,
+    icon: image,
+    // Icon is an opaque square artwork that should fill the whole rounded
+    // squircle instead of sitting on a plate.
+    full-bleed: bool,
+}
+
+component AppTile inherits Rectangle {
+    in property <AppEntry> entry;
+    in property <length> icon-size;
+    callback activated();
+
+    property <bool> launching: false;
+    property <float> scale: root.launching ? 0.90 : (touch.pressed ? 0.93 : (touch.has-hover ? 1.06 : 1.0));
+    animate scale { duration: 180ms; easing: ease-out-quad; }
+
+    // Rounded-square icon container (iPadOS uses ~22.5% corner radius squircle).
+    plate := Rectangle {
+        width: root.icon-size * root.scale;
+        height: self.width;
+        x: (root.width - self.width) / 2;
+        y: (root.icon-size - self.height) / 2;
+        border-radius: self.width * 0.225;
+        clip: true;
+        background: root.entry.full-bleed ? transparent : (touch.has-hover ? #ffffff : #fcfcfcee);
+        border-width: touch.has-hover ? 1.5px : (root.entry.full-bleed ? 0px : 0.5px);
+        border-color: touch.has-hover ? #ffffffaa : #00000018;
+        opacity: root.launching ? 0.65 : 1.0;
+        animate opacity { duration: 180ms; easing: ease-out-quad; }
+
+        Image {
+            source: root.entry.icon;
+            width: root.entry.full-bleed ? parent.width : parent.width * 0.68;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+            image-rendering: smooth;
+        }
+    }
+
+    // Label: crisp white text with a soft drop-shadow copy for legibility
+    // over any animated or static wallpaper without drawing any backdrop.
+    Text {
+        x: 0px;
+        y: root.icon-size + 10px + 1px;
+        width: root.width;
+        text: root.entry.name;
+        color: #00000088;
+        font-size: 13px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: 0px;
+        y: root.icon-size + 10px;
+        width: root.width;
+        text: root.entry.name;
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.launching = true;
+            reset.running = true;
+            root.activated();
+        }
+    }
+
+    reset := Timer {
+        interval: 400ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.launching = false;
+        }
+    }
+}
+
+export component LauncherWindow inherits Window {
+    title: "Grid Launcher";
+    no-frame: true;
+    background: transparent;
+    default-font-family: "Segoe UI";
+
+    in property <[AppEntry]> apps;
+    callback launch(string);
+
+    // iPadOS-proportioned layout metrics
+    property <length> icon-size: 88px;
+    property <length> cell-width: 128px;
+    property <length> cell-height: self.icon-size + 10px + 24px;
+    property <length> h-gap: 52px;
+    property <length> v-gap: 40px;
+    property <length> side-margin: 96px;
+    property <length> top-margin: 72px;
+    property <length> bottom-margin: 72px;
+
+    // Responsive column count based on screen width (4 to 8 columns)
+    property <int> columns: Math.max(4, Math.min(8, Math.floor((root.width - 2 * self.side-margin + self.h-gap) / (self.cell-width + self.h-gap))));
+    property <int> rows: Math.ceil(root.apps.length / self.columns);
+    property <length> grid-width: self.columns * self.cell-width + (self.columns - 1) * self.h-gap;
+    property <length> grid-left: (root.width - self.grid-width) / 2;
+
+    Flickable {
+        width: root.width;
+        height: root.height;
+        viewport-width: root.width;
+        viewport-height: Math.max(self.height, root.top-margin + root.rows * root.cell-height + Math.max(0, root.rows - 1) * root.v-gap + root.bottom-margin);
+
+        for entry[i] in root.apps: AppTile {
+            x: root.grid-left + Math.mod(i, root.columns) * (root.cell-width + root.h-gap);
+            y: root.top-margin + Math.floor(i / root.columns) * (root.cell-height + root.v-gap);
+            width: root.cell-width;
+            height: root.cell-height;
+            icon-size: root.icon-size;
+            entry: entry;
+            activated => { root.launch(entry.id); }
+        }
+    }
+}
