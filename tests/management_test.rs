@@ -173,39 +173,72 @@ fn test_native_context_menus() {
         unsafe { desktop_folder.CreateViewObject(windows::Win32::Foundation::HWND(std::ptr::null_mut())) };
     assert!(cm.is_ok(), "CreateViewObject for IContextMenu should succeed on desktop folder");
 
-    let notepad = std::path::Path::new("C:\\Windows\\notepad.exe");
-    if notepad.exists() {
-        let mut wide: Vec<u16> = notepad.to_string_lossy().encode_utf16().collect();
+    // Test path normalization
+    let p1 = std::path::Path::new(r"\\?\C:\Windows\notepad.exe");
+    let norm1 = grid_launcher::context_menu::normalize_file_path(p1);
+    assert_eq!(norm1.to_str().unwrap(), r"C:\Windows\notepad.exe");
+
+    let p2 = std::path::Path::new("\"C:/Windows/notepad.exe\"");
+    let norm2 = grid_launcher::context_menu::normalize_file_path(p2);
+    assert_eq!(norm2.to_str().unwrap(), r"C:\Windows\notepad.exe");
+
+    let targets = [
+        "C:\\Windows\\notepad.exe",
+        "C:\\Windows\\regedit.exe",
+        "C:\\Users\\Juki\\OneDrive\\Desktop\\Antigravity.lnk",
+    ];
+
+    for target in targets {
+        let path = std::path::Path::new(target);
+        if !path.exists() {
+            continue;
+        }
+
+        let normalized = grid_launcher::context_menu::normalize_file_path(path);
+        let mut wide: Vec<u16> = normalized.to_string_lossy().encode_utf16().collect();
         wide.push(0);
-        let mut pidl = std::ptr::null_mut();
-        let parse_res = unsafe {
-            windows::Win32::UI::Shell::SHParseDisplayName(
+
+        unsafe {
+            let mut pidl = std::ptr::null_mut();
+            let parse_res = windows::Win32::UI::Shell::SHParseDisplayName(
                 windows::core::PCWSTR(wide.as_ptr()),
                 None,
                 &mut pidl,
                 0,
                 None,
-            )
-        };
-        assert!(parse_res.is_ok(), "SHParseDisplayName for notepad.exe should succeed");
+            );
+            assert!(parse_res.is_ok(), "SHParseDisplayName for {target} should succeed: {parse_res:?}");
 
-        let mut child_pidl = std::ptr::null_mut();
-        let parent_res: windows::core::Result<windows::Win32::UI::Shell::IShellFolder> =
-            unsafe { windows::Win32::UI::Shell::SHBindToParent(pidl, Some(&mut child_pidl)) };
-        assert!(parent_res.is_ok(), "SHBindToParent should succeed");
-        let parent_folder = parent_res.unwrap();
+            let mut child_pidl = std::ptr::null_mut();
+            let parent_res: windows::core::Result<windows::Win32::UI::Shell::IShellFolder> =
+                windows::Win32::UI::Shell::SHBindToParent(pidl, Some(&mut child_pidl));
+            assert!(parent_res.is_ok(), "SHBindToParent for {target} should succeed");
+            let parent_folder = parent_res.unwrap();
 
-        let child_slice = [child_pidl as *const _];
-        let file_cm: windows::core::Result<windows::Win32::UI::Shell::IContextMenu> = unsafe {
-            parent_folder.GetUIObjectOf(
-                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                &child_slice,
-                None,
-            )
-        };
-        assert!(file_cm.is_ok(), "GetUIObjectOf IContextMenu for notepad.exe should succeed");
+            let child_slice = [child_pidl as *const _];
+            let file_cm: windows::core::Result<windows::Win32::UI::Shell::IContextMenu> =
+                parent_folder.GetUIObjectOf(
+                    windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                    &child_slice,
+                    None,
+                );
+            assert!(file_cm.is_ok(), "GetUIObjectOf for {target} should succeed");
+            let context_menu = file_cm.unwrap();
 
-        unsafe {
+            let hmenu = windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu().unwrap();
+            let query_res = context_menu.QueryContextMenu(
+                hmenu,
+                0,
+                1,
+                0x7FFF,
+                windows::Win32::UI::Shell::CMF_NORMAL,
+            );
+            assert!(query_res.is_ok(), "QueryContextMenu for {target} should succeed");
+
+            let item_count = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(hmenu));
+            assert!(item_count > 0, "Context menu for {target} should have at least 1 item");
+
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(hmenu);
             windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
         }
     }
