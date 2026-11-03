@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::log;
 use crate::widgets::{
     DEFAULT_GRID_COLUMNS, StickyChecklistItem, StickyNoteItem, TodoTaskItem, WidgetRecord,
-    WidgetType, clamp_widget_span, compute_grid_columns, find_initial_widget_grid_position,
-    generate_widget_entity_id, grid_cell_to_pixel_rect, now_unix_secs, pixel_pos_to_grid_cell,
-    pixel_size_to_grid_span, registry_entry, resolve_widget_grid_placement,
+    WidgetType, clamp_widget_span, compute_app_grid_positions, compute_grid_columns,
+    find_initial_widget_grid_position, generate_widget_entity_id, grid_cell_to_pixel_rect,
+    insert_widget_into_grid_order, now_unix_secs, pixel_pos_to_grid_cell, pixel_size_to_grid_span,
+    registry_entry, resolve_widget_grid_placement, solve_unified_grid_layout,
 };
 
 const CONFIG_VERSION: u32 = 4;
@@ -60,11 +61,33 @@ pub struct WorkspaceRecord {
     pub order: Vec<String>, // Top-level ordering in this workspace: "app:<id>" or "group:<id>"
     #[serde(default)]
     pub widgets: Vec<WidgetRecord>,
+    #[serde(default)]
+    pub grid_order: Vec<String>, // Unified grid ordering: "app:<id>", "group:<id>", or "widget:<id>"
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppDragResolution {
+    pub valid: bool,
+    pub drag_onto_item: bool,
+    pub drag_target_index: i32,
+    pub drop_slot: i32,
+    pub drop_indicator_visible: bool,
+    pub drop_indicator_x: f32,
+    pub drop_indicator_y: f32,
+    pub drop_indicator_h: f32,
 }
 
 impl WorkspaceRecord {
     pub fn ensure_consistency(&mut self) {
-        self.ensure_consistency_for_grid(DEFAULT_GRID_COLUMNS, 1920);
+        let max_widget_col = self
+            .widgets
+            .iter()
+            .map(|w| w.grid_col + w.col_span.max(1))
+            .max()
+            .unwrap_or(DEFAULT_GRID_COLUMNS);
+        let cols = max_widget_col.clamp(DEFAULT_GRID_COLUMNS, 8);
+        let screen_w = if cols > 6 { 1920 } else { 1440 };
+        self.ensure_consistency_for_grid(cols, screen_w);
     }
 
     pub fn ensure_consistency_for_grid(&mut self, columns: i32, screen_w: i32) {
@@ -104,6 +127,32 @@ impl WorkspaceRecord {
             placed.push(w);
         }
         self.widgets = placed;
+
+        normalize_grid_order(&self.order, &self.widgets, &mut self.grid_order, cols);
+        solve_unified_grid_layout(
+            &self.order,
+            &self.grid_order,
+            &mut self.widgets,
+            cols,
+            screen_w,
+            None,
+        );
+    }
+
+    pub fn compute_app_grid_positions(&self, columns: i32) -> Vec<(i32, i32)> {
+        let cols = columns.clamp(4, 8);
+        let mut widgets_clone = self.widgets.clone();
+        let mut grid_order = self.grid_order.clone();
+        normalize_grid_order(&self.order, &widgets_clone, &mut grid_order, cols);
+        solve_unified_grid_layout(
+            &self.order,
+            &grid_order,
+            &mut widgets_clone,
+            cols,
+            1920,
+            None,
+        )
+        .app_positions
     }
 }
 
@@ -123,6 +172,12 @@ pub struct LauncherConfig {
     pub order: Vec<String>, // Top-level ordering: "app:<id>" or "group:<id>"
     #[serde(default)]
     pub widgets: Vec<WidgetRecord>,
+    #[serde(default)]
+    pub grid_order: Vec<String>, // Unified grid ordering: "app:<id>", "group:<id>", or "widget:<id>"
+    #[serde(skip)]
+    pub active_columns: i32,
+    #[serde(skip)]
+    pub active_screen_w: i32,
 }
 
 fn normalize_layout(apps: &mut [AppRecord], groups: &[GroupRecord], order: &mut Vec<String>) {
@@ -179,6 +234,87 @@ fn normalize_layout(apps: &mut [AppRecord], groups: &[GroupRecord], order: &mut 
         }
     }
     *order = new_order;
+}
+
+/// Synchronizes `grid_order` (which contains `"app:<id>"`, `"group:<id>"`, and `"widget:<id>"`)
+/// with the normalized `order` and visible `widgets`.
+fn normalize_grid_order(
+    order: &[String],
+    widgets: &[WidgetRecord],
+    grid_order: &mut Vec<String>,
+    columns: i32,
+) {
+    let cols = columns.clamp(4, 8);
+    let valid_items: std::collections::HashSet<&str> = order.iter().map(|s| s.as_str()).collect();
+    let valid_widgets: std::collections::HashSet<String> = widgets
+        .iter()
+        .filter(|w| w.visible)
+        .map(|w| format!("widget:{}", w.id))
+        .collect();
+
+    if grid_order.is_empty() {
+        let app_positions = compute_app_grid_positions(order.len(), widgets, cols);
+        let mut combined: Vec<(i32, i32, u8, String)> =
+            Vec::with_capacity(order.len() + widgets.len());
+        for w in widgets.iter().filter(|w| w.visible) {
+            combined.push((w.grid_row, w.grid_col, 0, format!("widget:{}", w.id)));
+        }
+        for (tag, &(c, r)) in order.iter().zip(app_positions.iter()) {
+            combined.push((r, c, 1, tag.clone()));
+        }
+        combined.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        *grid_order = combined.into_iter().map(|(_, _, _, t)| t).collect();
+        return;
+    }
+
+    // 1. Retain only valid items and visible widgets, deduplicated
+    let mut seen = std::collections::HashSet::new();
+    grid_order.retain(|t| {
+        let valid = valid_items.contains(t.as_str()) || valid_widgets.contains(t.as_str());
+        valid && seen.insert(t.clone())
+    });
+
+    // 2. Ensure the relative order of app/group slots in `grid_order` matches `order`,
+    //    and append any newly added app/group items from `order`.
+    let existing_item_count = grid_order
+        .iter()
+        .filter(|t| t.starts_with("app:") || t.starts_with("group:"))
+        .count();
+    let mut order_iter = order.iter();
+    for slot in grid_order.iter_mut() {
+        if slot.starts_with("app:") || slot.starts_with("group:") {
+            if let Some(next_item) = order_iter.next() {
+                *slot = next_item.clone();
+            }
+        }
+    }
+    if order.len() > existing_item_count {
+        for remaining in order_iter {
+            grid_order.push(remaining.clone());
+        }
+    }
+
+    // 3. Insert any newly added visible widgets that are not yet in `grid_order` at their reading-order coordinates
+    let present_widgets: std::collections::HashSet<String> = grid_order
+        .iter()
+        .filter(|t| t.starts_with("widget:"))
+        .cloned()
+        .collect();
+    for w in widgets.iter().filter(|w| w.visible) {
+        let w_tag = format!("widget:{}", w.id);
+        if !present_widgets.contains(&w_tag) {
+            insert_widget_into_grid_order(
+                grid_order,
+                widgets,
+                &w.id,
+                w.grid_col,
+                w.grid_row,
+                w.col_span.max(1),
+                w.row_span.max(1),
+                cols,
+            );
+        }
+    }
 }
 
 fn generate_unique_id(prefix: &str, seed_name: &str) -> String {
@@ -252,6 +388,30 @@ pub fn save(cfg: &LauncherConfig) {
 }
 
 impl LauncherConfig {
+    pub fn effective_columns(&self) -> i32 {
+        if (4..=8).contains(&self.active_columns) {
+            self.active_columns
+        } else {
+            let max_w_col = self
+                .widgets
+                .iter()
+                .map(|w| w.grid_col + w.col_span.max(1))
+                .max()
+                .unwrap_or(DEFAULT_GRID_COLUMNS);
+            max_w_col.clamp(DEFAULT_GRID_COLUMNS, 8)
+        }
+    }
+
+    pub fn effective_screen_w(&self) -> i32 {
+        if self.active_screen_w >= 800 {
+            self.active_screen_w
+        } else if self.effective_columns() > 6 {
+            1920
+        } else {
+            1440
+        }
+    }
+
     /// Called immediately after deserializing from disk to handle v1/v2 -> v3 migration
     /// and populate active workspace mirror fields.
     pub fn post_deserialize(&mut self) {
@@ -259,14 +419,19 @@ impl LauncherConfig {
             // Migrate legacy single-page configuration into the initial "Home" workspace
             normalize_layout(&mut self.apps, &self.groups, &mut self.order);
             let default_id = "ws-home".to_string();
-            self.workspaces.push(WorkspaceRecord {
+            let mut ws = WorkspaceRecord {
                 id: default_id.clone(),
                 name: "Home".to_string(),
                 apps: self.apps.clone(),
                 groups: self.groups.clone(),
                 order: self.order.clone(),
                 widgets: self.widgets.clone(),
-            });
+                grid_order: self.grid_order.clone(),
+            };
+            ws.ensure_consistency();
+            self.grid_order = ws.grid_order.clone();
+            self.widgets = ws.widgets.clone();
+            self.workspaces.push(ws);
             self.active_workspace_id = default_id;
         } else {
             for ws in &mut self.workspaces {
@@ -293,14 +458,18 @@ impl LauncherConfig {
             } else {
                 self.active_workspace_id.clone()
             };
-            self.workspaces.push(WorkspaceRecord {
+            let mut ws = WorkspaceRecord {
                 id: default_id.clone(),
                 name: "Home".to_string(),
                 apps: self.apps.clone(),
                 groups: self.groups.clone(),
                 order: self.order.clone(),
                 widgets: self.widgets.clone(),
-            });
+                grid_order: self.grid_order.clone(),
+            };
+            ws.ensure_consistency();
+            self.grid_order = ws.grid_order.clone();
+            self.workspaces.push(ws);
             self.active_workspace_id = default_id;
         } else if !self.workspaces.iter().any(|w| w.id == self.active_workspace_id) {
             self.active_workspace_id = self.workspaces[0].id.clone();
@@ -312,14 +481,18 @@ impl LauncherConfig {
 
     fn sync_fields_to_active_workspace(&mut self) {
         self.ensure_workspaces_initialized();
+        let cols = self.effective_columns();
+        let screen_w = self.effective_screen_w();
         let active_id = self.active_workspace_id.clone();
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == active_id) {
             ws.apps = self.apps.clone();
             ws.groups = self.groups.clone();
             ws.order = self.order.clone();
             ws.widgets = self.widgets.clone();
-            ws.ensure_consistency();
+            ws.grid_order = self.grid_order.clone();
+            ws.ensure_consistency_for_grid(cols, screen_w);
             self.widgets = ws.widgets.clone();
+            self.grid_order = ws.grid_order.clone();
         }
     }
 
@@ -331,6 +504,7 @@ impl LauncherConfig {
             self.groups = ws.groups.clone();
             self.order = ws.order.clone();
             self.widgets = ws.widgets.clone();
+            self.grid_order = ws.grid_order.clone();
         }
     }
 
@@ -390,6 +564,7 @@ impl LauncherConfig {
             groups: Vec::new(),
             order: Vec::new(),
             widgets: Vec::new(),
+            grid_order: Vec::new(),
         });
 
         self.active_workspace_id = ws_id.clone();
@@ -687,9 +862,67 @@ impl LauncherConfig {
         if from_index >= self.order.len() || to_index >= self.order.len() || from_index == to_index {
             return false;
         }
+        let item_tag = self.order[from_index].clone();
+        let target_item_tag = self.order[to_index].clone();
+
         let item = self.order.remove(from_index);
         let dest = to_index.min(self.order.len());
         self.order.insert(dest, item);
+
+        // Also reflect this reorder inside `grid_order` relative to widgets
+        if let Some(grid_from) = self.grid_order.iter().position(|t| t == &item_tag) {
+            self.grid_order.remove(grid_from);
+            let grid_dest = self
+                .grid_order
+                .iter()
+                .position(|t| t == &target_item_tag)
+                .map(|pos| if to_index > from_index { pos + 1 } else { pos })
+                .unwrap_or(self.grid_order.len());
+            let insert_pos = grid_dest.min(self.grid_order.len());
+            self.grid_order.insert(insert_pos, item_tag);
+        }
+
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    /// Moves an application/group item relative to a widget in the unified grid order.
+    /// If `before` is true, the item is inserted immediately before the widget; otherwise immediately after.
+    pub fn move_item_relative_to_widget(&mut self, item_id: &str, widget_id: &str, before: bool) -> bool {
+        self.ensure_workspaces_initialized();
+        let item_tag = if self.groups.iter().any(|g| g.id == item_id) {
+            format!("group:{item_id}")
+        } else {
+            format!("app:{item_id}")
+        };
+        let widget_tag = format!("widget:{widget_id}");
+
+        let Some(from_pos) = self.grid_order.iter().position(|t| t == &item_tag) else {
+            return false;
+        };
+        self.grid_order.remove(from_pos);
+
+        let Some(widget_pos) = self.grid_order.iter().position(|t| t == &widget_tag) else {
+            self.grid_order.insert(from_pos.min(self.grid_order.len()), item_tag);
+            return false;
+        };
+
+        let insert_pos = if before {
+            widget_pos
+        } else {
+            widget_pos + 1
+        };
+        self.grid_order.insert(insert_pos.min(self.grid_order.len()), item_tag.clone());
+
+        // Reconstruct `self.order` from `grid_order` to preserve reading sequence
+        self.order = self
+            .grid_order
+            .iter()
+            .filter(|t| t.starts_with("app:") || t.starts_with("group:"))
+            .cloned()
+            .collect();
+
         self.sync_fields_to_active_workspace();
         save(self);
         true
@@ -819,6 +1052,8 @@ impl LauncherConfig {
 
     /// Repositions a widget on the active workspace by grid cell `(desired_col, desired_row)`,
     /// clamping to valid grid bounds and preventing overlap with other widgets.
+    /// If `desired_col` or `desired_row` is out-of-bounds (col < 0, row < 0, or col + col_span > columns),
+    /// rejects the movement and returns `false`.
     pub fn move_widget_grid(
         &mut self,
         widget_id: &str,
@@ -834,6 +1069,12 @@ impl LauncherConfig {
         };
         let cs = self.widgets[idx].col_span.clamp(1, cols);
         let rs = self.widgets[idx].row_span.max(1);
+
+        let max_col = (cols - cs).max(0);
+        if desired_col < 0 || desired_row < 0 || desired_col > max_col {
+            return false;
+        }
+
         let (col, row) = resolve_widget_grid_placement(
             &self.widgets,
             desired_col,
@@ -852,6 +1093,19 @@ impl LauncherConfig {
         self.widgets[idx].y = py;
         self.widgets[idx].width = pw;
         self.widgets[idx].height = ph;
+
+        // Keep unified `grid_order` in sync with the new widget position
+        insert_widget_into_grid_order(
+            &mut self.grid_order,
+            &self.widgets,
+            widget_id,
+            col,
+            row,
+            cs,
+            rs,
+            cols,
+        );
+
         self.sync_fields_to_active_workspace();
         save(self);
         true
@@ -908,6 +1162,18 @@ impl LauncherConfig {
         self.widgets[idx].y = py;
         self.widgets[idx].width = pw;
         self.widgets[idx].height = ph;
+
+        insert_widget_into_grid_order(
+            &mut self.grid_order,
+            &self.widgets,
+            widget_id,
+            col,
+            row,
+            cs,
+            rs,
+            cols,
+        );
+
         self.sync_fields_to_active_workspace();
         save(self);
         true
@@ -1613,6 +1879,9 @@ fn seed_initial() -> LauncherConfig {
         groups: Vec::new(),
         order: Vec::new(),
         widgets: Vec::new(),
+        grid_order: Vec::new(),
+        active_columns: 0,
+        active_screen_w: 0,
     };
     cfg.ensure_consistency();
     save(&cfg);

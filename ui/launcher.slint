@@ -665,7 +665,7 @@ component ImageWidgetCard inherits Rectangle {
     callback cycle-slideshow-interval(string);
 
     background: transparent;
-    clip: root.widget.image_display_mode == "cover";
+    clip: true;
 
     // 1. Selected Image (Direct, frameless, alpha-preserving presentation)
     if root.widget.image_has_data : Image {
@@ -1845,11 +1845,11 @@ component WorkspaceAdjacentWidgets inherits Rectangle {
         y: root.top-margin + w.grid_row * (root.cell-height + root.v-gap);
         width: w.col_span * root.cell-width + (w.col_span - 1) * root.h-gap;
         height: w.row_span * root.cell-height + (w.row_span - 1) * root.v-gap;
-        border-radius: self.is-clean-image ? 0px : 22px;
+        border-radius: 22px;
         background: self.is-clean-image ? transparent : #161a24cc;
         border-width: self.is-clean-image ? 0px : 1px;
         border-color: self.is-clean-image ? transparent : #ffffff26;
-        clip: !self.is-clean-image || w.image_display_mode != "contain";
+        clip: true;
 
         if w.widget_type == "clock" : VerticalLayout {
             padding: 12px;
@@ -2881,10 +2881,8 @@ export component LauncherWindow inherits Window {
             width: self.is-this-resizing ? root.widget-preview-w : self.grid-w;
             height: self.is-this-resizing ? root.widget-preview-h : self.grid-h;
 
-            border-radius: self.is-image-widget
-                ? (root.edit-mode ? 16px : 0px)
-                : 22px;
-            clip: !self.is-image-widget || root.edit-mode || (w.image_has_data && w.image_display_mode != "contain");
+            border-radius: 22px;
+            clip: true;
 
             // Image Widget in Normal Mode has a completely transparent container (no card background or border)
             background: self.is-image-widget
@@ -3047,8 +3045,8 @@ export component LauncherWindow inherits Window {
                                 root.widget-resolved-row = w.grid_row;
                                 root.widget-resolved-col-span = w.col_span;
                                 root.widget-resolved-row-span = w.row_span;
-                                root.widget-drag-start-mouse-x = self.mouse-x;
-                                root.widget-drag-start-mouse-y = self.mouse-y;
+                                root.widget-drag-start-mouse-x = w-card.grid-x + self.mouse-x;
+                                root.widget-drag-start-mouse-y = w-card.grid-y + self.mouse-y;
                                 root.widget-drag-ws-delta = 0;
                                 root.widget-edge-dir = 0;
                                 root.is-widget-dragging = true;
@@ -3077,10 +3075,12 @@ export component LauncherWindow inherits Window {
 
                     moved => {
                         if (root.is-widget-dragging && root.active-drag-widget-id == w.id) {
-                            let dx = self.mouse-x - root.widget-drag-start-mouse-x;
-                            let dy = self.mouse-y - root.widget-drag-start-mouse-y;
-                            let next-x = Math.max(24px, Math.min(root.width - w-card.grid-w - 24px, root.widget-preview-x + dx));
-                            let next-y = Math.max(48px, root.widget-preview-y + dy);
+                            let cur-abs-x = root.widget-preview-x + self.mouse-x;
+                            let cur-abs-y = root.widget-preview-y + self.mouse-y;
+                            let total-dx = cur-abs-x - root.widget-drag-start-mouse-x;
+                            let total-dy = cur-abs-y - root.widget-drag-start-mouse-y;
+                            let next-x = Math.max(0px, Math.min(root.width - w-card.grid-w, root.widget-orig-x + total-dx));
+                            let next-y = Math.max(0px, root.widget-orig-y + total-dy);
                             root.widget-preview-x = next-x;
                             root.widget-preview-y = next-y;
 
@@ -3099,7 +3099,7 @@ export component LauncherWindow inherits Window {
                             root.widget-resolved-col-span = resolved.col_span;
                             root.widget-resolved-row-span = resolved.row_span;
 
-                            let abs-cursor-x = next-x + self.mouse-x;
+                            let abs-cursor-x = cur-abs-x;
                             if (abs-cursor-x < 54px && (root.active-workspace-index + root.widget-drag-ws-delta) > 0 && root.widget-drag-ws-delta > -1) {
                                 if (root.widget-edge-dir != -1) {
                                     root.widget-edge-dir = -1;
@@ -3704,7 +3704,7 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
-    // Add Widget Gallery Modal (4 MVP Widgets with Live Previews)
+    // Add Widget Gallery Modal (Vertical List of Available Widget Types)
     // ---------------------------------------------------------
     if root.widget-picker-open : Rectangle {
         width: root.width;
@@ -3721,11 +3721,11 @@ export component LauncherWindow inherits Window {
         }
 
         Rectangle {
-            width: 580px;
-            height: 440px;
+            width: 480px;
+            height: 380px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 28px;
+            border-radius: 24px;
             background: #181b24f2;
             border-width: 1.5px;
             border-color: #ffffff38;
@@ -3737,11 +3737,11 @@ export component LauncherWindow inherits Window {
             }
 
             VerticalLayout {
-                padding-top: 22px;
-                padding-bottom: 22px;
-                padding-left: 26px;
-                padding-right: 26px;
-                spacing: 16px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 14px;
 
                 // Modal Header
                 HorizontalLayout {
@@ -3752,28 +3752,28 @@ export component LauncherWindow inherits Window {
                         Text {
                             text: "Add Widget";
                             color: #ffffff;
-                            font-size: 20px;
+                            font-size: 18px;
                             font-weight: 700;
                         }
                         Text {
-                            text: "Select a widget to place on the current workspace home screen.";
+                            text: "Select a widget to add to your home screen.";
                             color: #94a3b8;
                             font-size: 12px;
                         }
                     }
 
                     Rectangle {
-                        width: 30px;
-                        height: 30px;
-                        border-radius: 15px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
                         background: close-wp-touch.has-hover ? #ffffff3c : #ffffff1f;
                         border-width: 1px;
                         border-color: #ffffff28;
 
                         Image {
                             source: @image-url("../assets/icons/x.svg");
-                            width: 14px;
-                            height: 14px;
+                            width: 13px;
+                            height: 13px;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                         }
@@ -3785,280 +3785,243 @@ export component LauncherWindow inherits Window {
                     }
                 }
 
-                // 2x2 Grid of the 4 MVP Widgets
+                // Straightforward Vertical List of 4 Widget Types
                 VerticalLayout {
-                    spacing: 14px;
+                    spacing: 8px;
 
-                    // Row 1: Clock & Date | Sticky Notes
-                    HorizontalLayout {
-                        spacing: 14px;
+                    // 1. Image Row
+                    Rectangle {
+                        height: 56px;
+                        border-radius: 14px;
+                        background: wp-row-img.has-hover ? #ffffff1e : #ffffff0c;
+                        border-width: 1px;
+                        border-color: wp-row-img.has-hover ? #38bdf888 : #ffffff18;
 
-                        // 1. Clock & Date Card
-                        Rectangle {
-                            width: 257px;
-                            height: 156px;
-                            border-radius: 18px;
-                            background: wp-clock-touch.has-hover ? #ffffff1e : #ffffff10;
-                            border-width: 1px;
-                            border-color: wp-clock-touch.has-hover ? #38bdf8aa : #ffffff24;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            alignment: start;
 
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
-                                alignment: space-between;
+                            // Consistent Icon Container
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 10px;
+                                background: #c084fc28;
+                                border-width: 1px;
+                                border-color: #c084fc55;
 
-                                // Mini Preview
-                                Rectangle {
-                                    height: 68px;
-                                    border-radius: 12px;
-                                    background: #0f172a99;
-                                    border-width: 1px;
-                                    border-color: #ffffff1a;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        alignment: center;
-                                        Text {
-                                            text: "10:42 AM";
-                                            color: #ffffff;
-                                            font-size: 20px;
-                                            font-weight: 700;
-                                            horizontal-alignment: center;
-                                        }
-                                        Text {
-                                            text: "Wednesday · November 4";
-                                            color: #38bdf8;
-                                            font-size: 10px;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                        }
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    spacing: 2px;
-                                    Text {
-                                        text: "Clock & Date";
-                                        color: #ffffff;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                    }
-                                    Text {
-                                        text: "Local time, 12h/24h, seconds & date format.";
-                                        color: #cbd5e1;
-                                        font-size: 11px;
-                                        overflow: elide;
-                                    }
+                                Image {
+                                    source: @image-url("../assets/icons/image.svg");
+                                    width: 20px;
+                                    height: 20px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
                                 }
                             }
 
-                            wp-clock-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.widget-picker-open = false;
-                                    root.add-widget("clock", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "Image";
+                                    color: #ffffff;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Display personal photos, artwork, or photo slideshows.";
+                                    color: #cbd5e1;
+                                    font-size: 11px;
+                                    overflow: elide;
                                 }
                             }
                         }
 
-                        // 2. Sticky Notes Card
-                        Rectangle {
-                            width: 257px;
-                            height: 156px;
-                            border-radius: 18px;
-                            background: wp-sticky-touch.has-hover ? #ffffff1e : #ffffff10;
-                            border-width: 1px;
-                            border-color: wp-sticky-touch.has-hover ? #facc15aa : #ffffff24;
-
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
-                                alignment: space-between;
-
-                                // Mini Preview
-                                Rectangle {
-                                    height: 68px;
-                                    border-radius: 12px;
-                                    background: #332a14cc;
-                                    border-width: 1px;
-                                    border-color: #facc1544;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        spacing: 2px;
-                                        alignment: center;
-                                        Text {
-                                            text: "• Project ideas & quick notes";
-                                            color: #fef08a;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                        }
-                                        Text {
-                                            text: "☑ Multi-note tabs & autosave";
-                                            color: #ffffffcc;
-                                            font-size: 10px;
-                                        }
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    spacing: 2px;
-                                    Text {
-                                        text: "Sticky Notes";
-                                        color: #ffffff;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                    }
-                                    Text {
-                                        text: "Multiple notes, colors, bullets & checklists.";
-                                        color: #cbd5e1;
-                                        font-size: 11px;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-
-                            wp-sticky-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.widget-picker-open = false;
-                                    root.add-widget("sticky_notes", Math.round(root.width / 1px), Math.round(root.height / 1px));
-                                }
+                        wp-row-img := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.widget-picker-open = false;
+                                root.add-widget("image", Math.round(root.width / 1px), Math.round(root.height / 1px));
                             }
                         }
                     }
 
-                    // Row 2: To-do List | Image Widget
-                    HorizontalLayout {
-                        spacing: 14px;
+                    // 2. Sticky Notes Row
+                    Rectangle {
+                        height: 56px;
+                        border-radius: 14px;
+                        background: wp-row-sticky.has-hover ? #ffffff1e : #ffffff0c;
+                        border-width: 1px;
+                        border-color: wp-row-sticky.has-hover ? #facc1588 : #ffffff18;
 
-                        // 3. To-do List Card
-                        Rectangle {
-                            width: 257px;
-                            height: 156px;
-                            border-radius: 18px;
-                            background: wp-todo-touch.has-hover ? #ffffff1e : #ffffff10;
-                            border-width: 1px;
-                            border-color: wp-todo-touch.has-hover ? #22c55eaa : #ffffff24;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            alignment: start;
 
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
-                                alignment: space-between;
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 10px;
+                                background: #facc1528;
+                                border-width: 1px;
+                                border-color: #facc1555;
 
-                                // Mini Preview
-                                Rectangle {
-                                    height: 68px;
-                                    border-radius: 12px;
-                                    background: #0f172a99;
-                                    border-width: 1px;
-                                    border-color: #ffffff1a;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        spacing: 3px;
-                                        alignment: center;
-                                        Text {
-                                            text: "☐ Review design specs   [High]";
-                                            color: #ffffff;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                        }
-                                        Text {
-                                            text: "☑ Ship release build     [Today]";
-                                            color: #86efac;
-                                            font-size: 10px;
-                                        }
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    spacing: 2px;
-                                    Text {
-                                        text: "To-do List";
-                                        color: #ffffff;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                    }
-                                    Text {
-                                        text: "Tasks, priorities, due dates & reordering.";
-                                        color: #cbd5e1;
-                                        font-size: 11px;
-                                        overflow: elide;
-                                    }
+                                Image {
+                                    source: @image-url("../assets/icons/sticky-note.svg");
+                                    width: 20px;
+                                    height: 20px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
                                 }
                             }
 
-                            wp-todo-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.widget-picker-open = false;
-                                    root.add-widget("todo_list", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "Sticky Notes";
+                                    color: #ffffff;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Quick notes, multi-note tabs, colors & checklists.";
+                                    color: #cbd5e1;
+                                    font-size: 11px;
+                                    overflow: elide;
                                 }
                             }
                         }
 
-                        // 4. Image Widget Card
-                        Rectangle {
-                            width: 257px;
-                            height: 156px;
-                            border-radius: 18px;
-                            background: wp-img-touch.has-hover ? #ffffff1e : #ffffff10;
-                            border-width: 1px;
-                            border-color: wp-img-touch.has-hover ? #c084fcaa : #ffffff24;
+                        wp-row-sticky := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.widget-picker-open = false;
+                                root.add-widget("sticky_notes", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                            }
+                        }
+                    }
 
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
-                                alignment: space-between;
+                    // 3. Clock & Date Row
+                    Rectangle {
+                        height: 56px;
+                        border-radius: 14px;
+                        background: wp-row-clock.has-hover ? #ffffff1e : #ffffff0c;
+                        border-width: 1px;
+                        border-color: wp-row-clock.has-hover ? #38bdf888 : #ffffff18;
 
-                                // Mini Preview
-                                Rectangle {
-                                    height: 68px;
-                                    border-radius: 12px;
-                                    background: #1e1b4b99;
-                                    border-width: 1px;
-                                    border-color: #c084fc44;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        spacing: 2px;
-                                        alignment: center;
-                                        Text {
-                                            text: "Cover · Contain · Stretch";
-                                            color: #e9d5ff;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                        }
-                                        Text {
-                                            text: "Photo Frame & Slideshow";
-                                            color: #ffffffb8;
-                                            font-size: 10px;
-                                            horizontal-alignment: center;
-                                        }
-                                    }
-                                }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            alignment: start;
 
-                                VerticalLayout {
-                                    spacing: 2px;
-                                    Text {
-                                        text: "Image";
-                                        color: #ffffff;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                    }
-                                    Text {
-                                        text: "Display photos with fit modes & slideshow.";
-                                        color: #cbd5e1;
-                                        font-size: 11px;
-                                        overflow: elide;
-                                    }
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 10px;
+                                background: #38bdf828;
+                                border-width: 1px;
+                                border-color: #38bdf855;
+
+                                Image {
+                                    source: @image-url("../assets/icons/clock.svg");
+                                    width: 20px;
+                                    height: 20px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
                                 }
                             }
 
-                            wp-img-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.widget-picker-open = false;
-                                    root.add-widget("image", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "Clock & Date";
+                                    color: #ffffff;
+                                    font-size: 13px;
+                                    font-weight: 600;
                                 }
+                                Text {
+                                    text: "Local time, 12h/24h toggle, seconds & configurable date formats.";
+                                    color: #cbd5e1;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        wp-row-clock := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.widget-picker-open = false;
+                                root.add-widget("clock", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                            }
+                        }
+                    }
+
+                    // 4. To-do List Row
+                    Rectangle {
+                        height: 56px;
+                        border-radius: 14px;
+                        background: wp-row-todo.has-hover ? #ffffff1e : #ffffff0c;
+                        border-width: 1px;
+                        border-color: wp-row-todo.has-hover ? #22c55e88 : #ffffff18;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 10px;
+                                background: #22c55e28;
+                                border-width: 1px;
+                                border-color: #22c55e55;
+
+                                Image {
+                                    source: @image-url("../assets/icons/list-todo.svg");
+                                    width: 20px;
+                                    height: 20px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "To-do List";
+                                    color: #ffffff;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Task checklist with priority flags, due dates & reordering.";
+                                    color: #cbd5e1;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        wp-row-todo := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.widget-picker-open = false;
+                                root.add-widget("todo_list", Math.round(root.width / 1px), Math.round(root.height / 1px));
                             }
                         }
                     }

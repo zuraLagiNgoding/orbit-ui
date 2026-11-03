@@ -1210,8 +1210,8 @@ fn test_unified_grid_multi_cell_reflow_and_legacy_migration() {
     }
 
     // Verify recalculating grid when available columns shrink from 6 to 4 clamps widget into bounds [0..4)
-    assert!(cfg.move_widget_grid(&img_id, 3, 0, 6, 1440));
     assert!(cfg.resize_widget_grid(&img_id, 3, 2, 6, 1440));
+    assert!(cfg.move_widget_grid(&img_id, 3, 0, 6, 1440));
     cfg.recalculate_grid_for_columns(4, 960);
     let w = cfg.widgets.iter().find(|w| w.id == img_id).unwrap();
     assert!(
@@ -1325,3 +1325,219 @@ fn test_image_widget_transparent_png_alpha_preservation() {
 
 
 
+
+#[test]
+fn test_widget_far_right_positioning_and_boundary_rejection() {
+    use grid_launcher::config::LauncherConfig;
+    use grid_launcher::widgets::WidgetType;
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+
+    let cols = 6;
+    let screen_w = 1440;
+
+    // 1. Test 1x1 widget moved to the far-right starting column (col = 5)
+    let w1_id = cfg.add_widget(WidgetType::Clock, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w1_id, 1, 1, cols, screen_w));
+    assert!(
+        cfg.move_widget_grid(&w1_id, 5, 0, cols, screen_w),
+        "1x1 widget must be able to reach far-right column 5"
+    );
+    let w1 = cfg.widgets.iter().find(|w| w.id == w1_id).unwrap();
+    assert_eq!((w1.grid_col, w1.grid_row), (5, 0));
+
+    // 2. Test 2x1 widget moved to the far-right starting column (col = 4)
+    let w2_id = cfg.add_widget(WidgetType::StickyNotes, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w2_id, 2, 1, cols, screen_w));
+    assert!(
+        cfg.move_widget_grid(&w2_id, 4, 1, cols, screen_w),
+        "2x1 widget must be able to reach far-right column 4"
+    );
+    let w2 = cfg.widgets.iter().find(|w| w.id == w2_id).unwrap();
+    assert_eq!((w2.grid_col, w2.grid_row), (4, 1));
+
+    // 3. Test 3x2 widget moved to the far-right starting column (col = 3)
+    let w3_id = cfg.add_widget(WidgetType::Image, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w3_id, 3, 2, cols, screen_w));
+    assert!(
+        cfg.move_widget_grid(&w3_id, 3, 2, cols, screen_w),
+        "3x2 widget must be able to reach far-right column 3"
+    );
+    let w3 = cfg.widgets.iter().find(|w| w.id == w3_id).unwrap();
+    assert_eq!((w3.grid_col, w3.grid_row), (3, 2));
+
+    // 4. Verify invalid out-of-bounds positions are rejected
+    assert!(
+        !cfg.move_widget_grid(&w1_id, 6, 0, cols, screen_w),
+        "1x1 widget at col 6 is out of bounds for cols=6 and must return false"
+    );
+    assert!(
+        !cfg.move_widget_grid(&w1_id, -1, 0, cols, screen_w),
+        "Negative col must return false"
+    );
+    assert!(
+        !cfg.move_widget_grid(&w1_id, 0, -1, cols, screen_w),
+        "Negative row must return false"
+    );
+    assert!(
+        !cfg.move_widget_grid(&w2_id, 5, 1, cols, screen_w),
+        "2x1 widget at col 5 would span into col 6 (out of bounds) and must return false"
+    );
+    assert!(
+        !cfg.move_widget_grid(&w3_id, 4, 2, cols, screen_w),
+        "3x2 widget at col 4 would span into col 6 (out of bounds) and must return false"
+    );
+
+    // Verify widget positions remained untouched after rejected out-of-bounds attempts
+    let rw1 = cfg.widgets.iter().find(|w| w.id == w1_id).unwrap();
+    assert_eq!((rw1.grid_col, rw1.grid_row), (5, 0));
+}
+
+#[test]
+fn test_mixed_application_and_widget_relative_ordering() {
+    use grid_launcher::config::{AppRecord, LauncherConfig};
+    use grid_launcher::widgets::WidgetType;
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+
+    let cols = 6;
+    let screen_w = 1440;
+
+    // Add 4 applications
+    for i in 0..4 {
+        cfg.add_app(AppRecord {
+            id: format!("app-seq-{i}"),
+            name: format!("Sequence App {i}"),
+            target: format!("C:\\Dummy\\seq_{i}.exe"),
+            arguments: String::new(),
+            working_dir: String::new(),
+            icon_file: None,
+            full_bleed: false,
+            group_id: None,
+        });
+    }
+
+    // Add a 2x1 widget
+    let w_id = cfg.add_widget(WidgetType::Clock, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w_id, 2, 1, cols, screen_w));
+
+    // 1. Move item immediately before widget
+    assert!(cfg.move_item_relative_to_widget("app-seq-3", &w_id, true));
+    let w_tag = format!("widget:{w_id}");
+    let pos_app3 = cfg.grid_order.iter().position(|t| t == "app:app-seq-3").unwrap();
+    let pos_w = cfg.grid_order.iter().position(|t| t == &w_tag).unwrap();
+    assert_eq!(
+        pos_app3 + 1,
+        pos_w,
+        "app:app-seq-3 must be positioned immediately before the widget in grid_order"
+    );
+
+    // 2. Move item immediately after widget
+    assert!(cfg.move_item_relative_to_widget("app-seq-0", &w_id, false));
+    let pos_app0 = cfg.grid_order.iter().position(|t| t == "app:app-seq-0").unwrap();
+    let pos_w = cfg.grid_order.iter().position(|t| t == &w_tag).unwrap();
+    assert_eq!(
+        pos_w + 1,
+        pos_app0,
+        "app:app-seq-0 must be positioned immediately after the widget in grid_order"
+    );
+
+    // 3. Add a second widget and move an application item between the two widgets
+    let w2_id = cfg.add_widget(WidgetType::StickyNotes, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w2_id, 2, 1, cols, screen_w));
+    let w2_tag = format!("widget:{w2_id}");
+
+    // Move app-seq-1 after widget 1 and before widget 2
+    assert!(cfg.move_item_relative_to_widget("app-seq-1", &w_id, false));
+    let pos_w1 = cfg.grid_order.iter().position(|t| t == &w_tag).unwrap();
+    let pos_app1 = cfg.grid_order.iter().position(|t| t == "app:app-seq-1").unwrap();
+    assert!(pos_app1 > pos_w1);
+
+    // 4. Persistence across serialize/deserialize
+    let json = serde_json::to_string(&cfg).expect("serialize");
+    let mut restored: LauncherConfig = serde_json::from_str(&json).expect("deserialize");
+    restored.post_deserialize();
+    assert_eq!(restored.grid_order, cfg.grid_order);
+    assert_eq!(restored.order, cfg.order);
+}
+
+#[test]
+fn test_mixed_layout_multi_cell_widgets_and_apps_reflow_no_overlap() {
+    use grid_launcher::config::{AppRecord, LauncherConfig};
+    use grid_launcher::widgets::{WidgetType, cells_overlap};
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+
+    let cols = 6;
+    let screen_w = 1440;
+
+    // Add 8 applications
+    for i in 0..8 {
+        cfg.add_app(AppRecord {
+            id: format!("mixed-app-{i}"),
+            name: format!("Mixed App {i}"),
+            target: format!("C:\\Dummy\\mixed_{i}.exe"),
+            arguments: String::new(),
+            working_dir: String::new(),
+            icon_file: None,
+            full_bleed: false,
+            group_id: None,
+        });
+    }
+
+    // Add 1x2, 2x2, and 3x2 widgets
+    let w1_id = cfg.add_widget(WidgetType::StickyNotes, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w1_id, 1, 2, cols, screen_w));
+
+    let w2_id = cfg.add_widget(WidgetType::Clock, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w2_id, 2, 2, cols, screen_w));
+
+    let w3_id = cfg.add_widget(WidgetType::Image, screen_w, 900);
+    assert!(cfg.resize_widget_grid(&w3_id, 3, 2, cols, screen_w));
+
+    // Verify computed positions of all apps never collide with any of the 3 multi-cell widgets
+    let app_positions = cfg.workspaces[0].compute_app_grid_positions(cols);
+    assert_eq!(app_positions.len(), 8);
+
+    for (app_idx, &(ac, ar)) in app_positions.iter().enumerate() {
+        assert!(ac >= 0 && ac < cols);
+        assert!(ar >= 0);
+        for w in &cfg.widgets {
+            assert!(
+                !cells_overlap(w.grid_col, w.grid_row, w.col_span, w.row_span, ac, ar, 1, 1),
+                "App {app_idx} at ({ac}, {ar}) collides with widget {} at ({}, {}) span {}x{}",
+                w.id,
+                w.grid_col,
+                w.grid_row,
+                w.col_span,
+                w.row_span
+            );
+        }
+    }
+
+    // Verify none of the widgets collide with each other
+    for (i, wa) in cfg.widgets.iter().enumerate() {
+        for (j, wb) in cfg.widgets.iter().enumerate() {
+            if i != j {
+                assert!(
+                    !cells_overlap(
+                        wa.grid_col,
+                        wa.grid_row,
+                        wa.col_span,
+                        wa.row_span,
+                        wb.grid_col,
+                        wb.grid_row,
+                        wb.col_span,
+                        wb.row_span
+                    ),
+                    "Widget {} and Widget {} overlap!",
+                    wa.id,
+                    wb.id
+                );
+            }
+        }
+    }
+}

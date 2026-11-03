@@ -528,7 +528,7 @@ impl WidgetRecord {
             clock_config: ClockWidgetConfig::default(),
             todo_config: TodoListWidgetConfig::default(),
         };
-        record.normalize();
+        record.normalize_for_grid(columns, screen_w);
         record
     }
 
@@ -674,6 +674,17 @@ pub fn pixel_size_to_grid_span(
     let raw_cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64).round() as i32;
     let raw_rs = ((height + GRID_V_GAP) as f64 / pitch_y as f64).round() as i32;
     clamp_widget_span(widget_type, raw_cs, raw_rs, columns)
+}
+
+pub fn is_valid_widget_grid_position(
+    col: i32,
+    row: i32,
+    col_span: i32,
+    row_span: i32,
+    columns: i32,
+) -> bool {
+    let cols = columns.clamp(4, 8);
+    col >= 0 && row >= 0 && col_span >= 1 && row_span >= 1 && col + col_span <= cols
 }
 
 pub fn cells_overlap(
@@ -827,6 +838,255 @@ pub fn find_initial_widget_grid_position(
     }
 
     resolve_widget_grid_placement(existing, 0, 0, cs, rs, cols, None)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnifiedGridSolution {
+    /// Ordered `(col, row)` positions corresponding 1:1 with the `"app:..."` and `"group:..."` entries in `order`.
+    pub app_positions: Vec<(i32, i32)>,
+    /// Ordered `(tag, col, row, col_span, row_span)` for every element in `grid_order`.
+    pub element_rects: Vec<(String, i32, i32, i32, i32)>,
+}
+
+pub fn advance_reading_pos(row: i32, col: i32, col_span: i32, cols: i32) -> (i32, i32) {
+    if col + col_span < cols {
+        (row, col + col_span)
+    } else {
+        (row + 1, 0)
+    }
+}
+
+pub fn rect_overlaps_occupied(
+    occupied: &std::collections::HashSet<(i32, i32)>,
+    col: i32,
+    row: i32,
+    col_span: i32,
+    row_span: i32,
+) -> bool {
+    for r in row..(row + row_span.max(1)) {
+        for c in col..(col + col_span.max(1)) {
+            if occupied.contains(&(c, r)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn mark_rect_occupied(
+    occupied: &mut std::collections::HashSet<(i32, i32)>,
+    col: i32,
+    row: i32,
+    col_span: i32,
+    row_span: i32,
+) {
+    for r in row..(row + row_span.max(1)) {
+        for c in col..(col + col_span.max(1)) {
+            occupied.insert((c, r));
+        }
+    }
+}
+
+pub fn find_first_free_rect(
+    occupied: &std::collections::HashSet<(i32, i32)>,
+    min_reading_pos: (i32, i32),
+    col_span: i32,
+    row_span: i32,
+    columns: i32,
+) -> (i32, i32) {
+    let cols = columns.clamp(4, 8);
+    let cs = col_span.clamp(1, cols);
+    let rs = row_span.max(1);
+    let max_col = (cols - cs).max(0);
+    let (min_row, min_col) = (min_reading_pos.0.max(0), min_reading_pos.1.max(0));
+
+    let mut r = min_row;
+    loop {
+        let start_col = if r == min_row { min_col } else { 0 };
+        if start_col <= max_col {
+            for c in start_col..=max_col {
+                if !rect_overlaps_occupied(occupied, c, r, cs, rs) {
+                    return (c, r);
+                }
+            }
+        }
+        r += 1;
+    }
+}
+
+/// Identifies which widgets in `grid_order` are currently flush/packed against their preceding items
+/// (so that if an item before them is removed or moved after them, they pull back cleanly).
+pub fn detect_packed_widgets(
+    grid_order: &[String],
+    widgets: &[WidgetRecord],
+    columns: i32,
+) -> std::collections::HashSet<String> {
+    let cols = columns.clamp(4, 8);
+    let mut occupied = std::collections::HashSet::new();
+    let mut min_reading_pos = (0i32, 0i32);
+    let mut packed = std::collections::HashSet::new();
+
+    for tag in grid_order {
+        if let Some(wid) = tag.strip_prefix("widget:") {
+            if let Some(w) = widgets.iter().find(|w| w.id == wid && w.visible) {
+                let (cs, rs) = clamp_widget_span(w.widget_type, w.col_span, w.row_span, cols);
+                let (expected_col, expected_row) =
+                    find_first_free_rect(&occupied, min_reading_pos, cs, rs, cols);
+                if (w.grid_col, w.grid_row) == (expected_col, expected_row) {
+                    packed.insert(w.id.clone());
+                }
+                let actual_col = w.grid_col.clamp(0, (cols - cs).max(0));
+                let actual_row = w.grid_row.max(0);
+                let (placed_col, placed_row) = if (actual_row, actual_col) >= min_reading_pos
+                    && !rect_overlaps_occupied(&occupied, actual_col, actual_row, cs, rs)
+                {
+                    (actual_col, actual_row)
+                } else {
+                    (expected_col, expected_row)
+                };
+                mark_rect_occupied(&mut occupied, placed_col, placed_row, cs, rs);
+                min_reading_pos = advance_reading_pos(placed_row, placed_col, cs, cols);
+            }
+        } else if tag.starts_with("app:") || tag.starts_with("group:") {
+            let (col, row) = find_first_free_rect(&occupied, min_reading_pos, 1, 1, cols);
+            mark_rect_occupied(&mut occupied, col, row, 1, 1);
+            min_reading_pos = advance_reading_pos(row, col, 1, cols);
+        }
+    }
+
+    packed
+}
+
+/// Solves the unified grid layout for both `1x1` application/group items and multi-cell widgets
+/// according to their unified reading-order sequence `grid_order`.
+pub fn solve_unified_grid_layout(
+    order: &[String],
+    grid_order: &[String],
+    widgets: &mut [WidgetRecord],
+    columns: i32,
+    screen_w: i32,
+    reflow_widget_ids: Option<&std::collections::HashSet<String>>,
+) -> UnifiedGridSolution {
+    let cols = columns.clamp(4, 8);
+    let mut occupied = std::collections::HashSet::new();
+    let mut min_reading_pos = (0i32, 0i32);
+    let mut app_pos_map = std::collections::HashMap::with_capacity(order.len());
+    let mut element_rects = Vec::with_capacity(grid_order.len());
+
+    for tag in grid_order {
+        if let Some(wid) = tag.strip_prefix("widget:") {
+            if let Some(w) = widgets.iter_mut().find(|w| w.id == wid && w.visible) {
+                let (cs, rs) = clamp_widget_span(w.widget_type, w.col_span, w.row_span, cols);
+                let cur_col = w.grid_col.clamp(0, (cols - cs).max(0));
+                let cur_row = w.grid_row.max(0);
+                let pull_back = reflow_widget_ids
+                    .map(|set| set.contains(&w.id))
+                    .unwrap_or(false);
+
+                let (col, row) = if !pull_back
+                    && (cur_row, cur_col) >= min_reading_pos
+                    && !rect_overlaps_occupied(&occupied, cur_col, cur_row, cs, rs)
+                {
+                    (cur_col, cur_row)
+                } else {
+                    find_first_free_rect(&occupied, min_reading_pos, cs, rs, cols)
+                };
+
+                let (px, py, pw, ph) = grid_cell_to_pixel_rect(col, row, cs, rs, screen_w, cols);
+                w.grid_col = col;
+                w.grid_row = row;
+                w.col_span = cs;
+                w.row_span = rs;
+                w.x = px;
+                w.y = py;
+                w.width = pw;
+                w.height = ph;
+
+                mark_rect_occupied(&mut occupied, col, row, cs, rs);
+                min_reading_pos = advance_reading_pos(row, col, cs, cols);
+                element_rects.push((tag.clone(), col, row, cs, rs));
+            }
+        } else if tag.starts_with("app:") || tag.starts_with("group:") {
+            let (col, row) = find_first_free_rect(&occupied, min_reading_pos, 1, 1, cols);
+            mark_rect_occupied(&mut occupied, col, row, 1, 1);
+            app_pos_map.insert(tag.clone(), (col, row));
+            min_reading_pos = advance_reading_pos(row, col, 1, cols);
+            element_rects.push((tag.clone(), col, row, 1, 1));
+        }
+    }
+
+    let mut app_positions = Vec::with_capacity(order.len());
+    for tag in order {
+        if let Some(&pos) = app_pos_map.get(tag) {
+            app_positions.push(pos);
+        } else {
+            let (col, row) = find_first_free_rect(&occupied, min_reading_pos, 1, 1, cols);
+            mark_rect_occupied(&mut occupied, col, row, 1, 1);
+            min_reading_pos = advance_reading_pos(row, col, 1, cols);
+            app_positions.push((col, row));
+        }
+    }
+
+    UnifiedGridSolution {
+        app_positions,
+        element_rects,
+    }
+}
+
+/// Updates `grid_order` when a widget `widget_id` is explicitly moved or resized to `(w_col, w_row, w_cs, w_rs)`,
+/// preserving the relative order of all other elements while placing `widget:<widget_id>` at its new
+/// reading-order position `(w_row, w_col)`.
+pub fn insert_widget_into_grid_order(
+    grid_order: &mut Vec<String>,
+    widgets: &[WidgetRecord],
+    widget_id: &str,
+    w_col: i32,
+    w_row: i32,
+    w_cs: i32,
+    w_rs: i32,
+    columns: i32,
+) {
+    let cols = columns.clamp(4, 8);
+    let w_tag = format!("widget:{widget_id}");
+    grid_order.retain(|t| t != &w_tag);
+
+    let mut occupied = std::collections::HashSet::new();
+    mark_rect_occupied(&mut occupied, w_col, w_row, w_cs, w_rs);
+
+    let mut min_reading_pos = (0i32, 0i32);
+    let mut insert_idx = grid_order.len();
+
+    for (idx, tag) in grid_order.iter().enumerate() {
+        let (e_col, e_row, e_cs, e_rs) = if let Some(wid) = tag.strip_prefix("widget:") {
+            if let Some(other) = widgets.iter().find(|w| w.id == wid && w.visible) {
+                let (cs, rs) = clamp_widget_span(other.widget_type, other.col_span, other.row_span, cols);
+                let cur_c = other.grid_col.clamp(0, (cols - cs).max(0));
+                let cur_r = other.grid_row.max(0);
+                let (c, r) = if (cur_r, cur_c) >= min_reading_pos
+                    && !rect_overlaps_occupied(&occupied, cur_c, cur_r, cs, rs)
+                {
+                    (cur_c, cur_r)
+                } else {
+                    find_first_free_rect(&occupied, min_reading_pos, cs, rs, cols)
+                };
+                (c, r, cs, rs)
+            } else {
+                continue;
+            }
+        } else {
+            let (c, r) = find_first_free_rect(&occupied, min_reading_pos, 1, 1, cols);
+            (c, r, 1, 1)
+        };
+
+        if insert_idx == grid_order.len() && (e_row, e_col) > (w_row, w_col) {
+            insert_idx = idx;
+        }
+
+        mark_rect_occupied(&mut occupied, e_col, e_row, e_cs, e_rs);
+        min_reading_pos = advance_reading_pos(e_row, e_col, e_cs, cols);
+    }
+
+    grid_order.insert(insert_idx, w_tag);
 }
 
 pub fn snap_to_grid(val: i32) -> i32 {

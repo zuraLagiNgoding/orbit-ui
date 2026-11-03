@@ -28,10 +28,9 @@ use windows::core::w;
 use config::{AppRecord, LauncherConfig, WorkspaceRecord};
 use widgets::{
     GRID_CELL_HEIGHT, GRID_CELL_WIDTH, GRID_H_GAP, GRID_ICON_SIZE, GRID_TOP_MARGIN, GRID_V_GAP,
-    WidgetRecord, WidgetType, compute_app_grid_positions, compute_grid_columns, compute_grid_left,
-    format_clock_and_date, grid_cell_to_pixel_rect, load_widget_image_data, pick_image_files,
-    pixel_pos_to_grid_cell, pixel_size_to_grid_span, registry_entry, resolve_widget_grid_placement,
-    widget_cells_overlap_any, widget_image_cache_key,
+    WidgetRecord, WidgetType, compute_grid_columns, compute_grid_left, format_clock_and_date,
+    grid_cell_to_pixel_rect, load_widget_image_data, pick_image_files, pixel_pos_to_grid_cell,
+    pixel_size_to_grid_span, registry_entry, resolve_widget_grid_placement, widget_image_cache_key,
 };
 
 slint::include_modules!();
@@ -394,7 +393,7 @@ impl UiModelCache {
         }
 
         // Compute non-overlapping unified grid cell coordinates around all visible widgets
-        let app_positions = compute_app_grid_positions(grid_items.len(), &ws.widgets, cols);
+        let app_positions = ws.compute_app_grid_positions(cols);
         let mut max_row = 1i32;
         for (item, (col, row)) in grid_items.iter_mut().zip(app_positions.iter()) {
             item.grid_col = *col;
@@ -1123,7 +1122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Resolve Live Application Drag Preview on Unified Grid (Prevents Widget Overlap)
+    // Resolve Live Application Drag Preview on Unified Grid (Supports widgets as insertion targets)
     {
         let cfg_clone = config_arc.clone();
         ui.on_resolve_app_drag_preview(move |cur_x, cur_y, src_idx, ws_delta, columns, screen_w| {
@@ -1132,9 +1131,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let grid_left = compute_grid_left(screen_w, cols);
             let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
             let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
-
-            let raw_col = ((cur_x - grid_left + pitch_x / 2).div_euclid(pitch_x)).clamp(0, cols - 1);
-            let raw_row = ((cur_y - GRID_TOP_MARGIN + pitch_y / 2).div_euclid(pitch_y)).max(0);
 
             let active_idx = cfg.active_workspace_index();
             let target_idx_i32 = active_idx as i32 + ws_delta;
@@ -1151,27 +1147,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
             }
             let target_ws = &cfg.workspaces[target_idx_i32 as usize];
+            let line_h = 60;
 
-            // 1. Prevent dragging/dropping an application onto an occupied multi-cell widget area
-            if widget_cells_overlap_any(&target_ws.widgets, raw_col, raw_row, 1, 1, None) {
-                return AppDragPreview {
-                    valid: false,
-                    drag_onto_item: false,
-                    drag_target_index: -1,
-                    drop_slot: -1,
-                    drop_indicator_visible: false,
-                    drop_indicator_x: 0.0,
-                    drop_indicator_y: 0.0,
-                    drop_indicator_h: 60.0,
-                };
+            // Check if cursor is over or near any visible widget in the target workspace
+            for w in target_ws.widgets.iter().filter(|w| w.visible) {
+                let w_x = grid_left + w.grid_col * pitch_x;
+                let w_y = GRID_TOP_MARGIN + w.grid_row * pitch_y;
+                let w_w = w.col_span * GRID_CELL_WIDTH + (w.col_span - 1) * GRID_H_GAP;
+                let w_h = w.row_span * GRID_CELL_HEIGHT + (w.row_span - 1) * GRID_V_GAP;
+
+                if cur_x >= w_x - 12 && cur_x <= w_x + w_w + 12 && cur_y >= w_y && cur_y <= w_y + w_h {
+                    // Hovering over widget area: allow inserting before or after this widget
+                    let w_tag = format!("widget:{}", w.id);
+                    let widget_grid_idx = target_ws.grid_order.iter().position(|t| t == &w_tag);
+                    let is_left_half = cur_x < (w_x + w_w / 2);
+
+                    let target_app_slot = if let Some(g_idx) = widget_grid_idx {
+                        let before_count = target_ws.grid_order[..g_idx]
+                            .iter()
+                            .filter(|t| t.starts_with("app:") || t.starts_with("group:"))
+                            .count();
+                        if is_left_half {
+                            before_count as i32
+                        } else {
+                            (before_count as i32 + 1).min(target_ws.order.len() as i32)
+                        }
+                    } else {
+                        target_ws.order.len() as i32
+                    };
+
+                    let ind_x = if is_left_half {
+                        if w.grid_col == 0 {
+                            w_x - 6
+                        } else {
+                            w_x - (GRID_H_GAP / 2) - 2
+                        }
+                    } else {
+                        if w.grid_col + w.col_span >= cols {
+                            w_x + w_w + 2
+                        } else {
+                            w_x + w_w + (GRID_H_GAP / 2) - 2
+                        }
+                    };
+                    let ind_y = w_y + (GRID_ICON_SIZE - line_h) / 2 - 4;
+
+                    return AppDragPreview {
+                        valid: true,
+                        drag_onto_item: false,
+                        drag_target_index: -1,
+                        drop_slot: target_app_slot,
+                        drop_indicator_visible: true,
+                        drop_indicator_x: ind_x as f32,
+                        drop_indicator_y: ind_y as f32,
+                        drop_indicator_h: line_h as f32,
+                    };
+                }
             }
 
+            let raw_col = ((cur_x - grid_left + pitch_x / 2).div_euclid(pitch_x)).clamp(0, cols - 1);
+            let raw_row = ((cur_y - GRID_TOP_MARGIN + pitch_y / 2).div_euclid(pitch_y)).max(0);
+
             let target_len = target_ws.order.len();
-            let line_h = 60;
 
             if target_len == 0 {
                 // Destination workspace has no app items yet: place indicator at the first unoccupied cell
-                let first_pos = compute_app_grid_positions(1, &target_ws.widgets, cols);
+                let first_pos = target_ws.compute_app_grid_positions(cols);
                 let (col, row) = first_pos.first().copied().unwrap_or((0, 0));
                 let cell_x = grid_left + col * pitch_x;
                 let cell_y = GRID_TOP_MARGIN + row * pitch_y;
@@ -1193,7 +1233,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
             }
 
-            let app_positions = compute_app_grid_positions(target_len, &target_ws.widgets, cols);
+            let app_positions = target_ws.compute_app_grid_positions(cols);
 
             // Find the app item at (raw_col, raw_row), or the nearest app item in reading order
             let mut cell_idx = target_len - 1;
