@@ -36,27 +36,25 @@ export struct WorkspaceItem {
 }
 
 // -------------------------------------------------------------
-// Component: PillButton (Restrained Classic Desktop Toolbar Button)
+// Component: PillButton (Pixel-perfect icon + text button)
 // -------------------------------------------------------------
 component PillButton inherits Rectangle {
     in property <image> icon;
     in property <string> text: "";
     in property <bool> has-icon: true;
     in property <bool> active: false;
-    in property <color> active-bg: #0078d4;
-    in property <color> hover-bg: #32363e;
-    in property <color> idle-bg: #262930;
-    in property <color> border-col: #3a3e46;
+    in property <color> active-bg: #ffffff28;
+    in property <color> hover-bg: #ffffff18;
+    in property <color> idle-bg: transparent;
     in property <length> icon-size: 13px;
-    in property <length> btn-height: 26px;
-    in property <length> h-padding: 10px;
+    in property <length> btn-height: 30px;
+    in property <length> h-padding: 11px;
     callback clicked();
 
     height: root.btn-height;
-    border-radius: 3px;
-    border-width: 1px;
-    border-color: root.active ? #2899f5 : (touch.has-hover ? #5a606a : root.border-col);
+    border-radius: self.height / 2;
     background: root.active ? root.active-bg : (touch.has-hover ? root.hover-bg : root.idle-bg);
+    animate background { duration: 150ms; easing: ease-out; }
 
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -83,9 +81,9 @@ component PillButton inherits Rectangle {
 
         if root.text != "" : Text {
             text: root.text;
-            color: #f0f2f5;
+            color: #ffffff;
             font-size: 12px;
-            font-weight: 400;
+            font-weight: 500;
             vertical-alignment: center;
             y: (parent.height - self.height) / 2;
         }
@@ -1266,44 +1264,44 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
-    // Bottom Restrained Desktop Workspace Switcher Bar
+    // Bottom iPadOS-Style Compact Floating Workspace Navigation Bar
     // ---------------------------------------------------------
     workspace-bar := Rectangle {
         x: (root.width - self.width) / 2;
-        y: root.height - 46px;
-        width: Math.max(84px, root.workspace-count * 76px + 6px);
-        height: 26px;
-        border-radius: 3px;
-        background: #1c1e22f0;
+        y: root.height - 48px;
+        width: Math.max(76px, root.workspace-count * 72px + 8px);
+        height: 28px;
+        border-radius: 14px;
+        background: #14161c72;
         border-width: 1px;
-        border-color: #3a3e46;
+        border-color: #ffffff1f;
 
         HorizontalLayout {
-            padding-left: 3px;
-            padding-right: 3px;
-            spacing: 2px;
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 4px;
             alignment: center;
 
             for ws[widx] in root.workspaces: Rectangle {
-                width: 72px;
+                width: 68px;
                 height: 20px;
                 y: (parent.height - self.height) / 2;
-                border-radius: 2px;
-                background: ws.active ? #0078d4 : (ws-pill-touch.has-hover ? #32363e : transparent);
-                border-width: ws.active ? 1px : 0px;
-                border-color: #2899f5;
+                border-radius: 10px;
+                background: ws.active ? #ffffff26 : (ws-pill-touch.has-hover ? #ffffff14 : transparent);
+                animate background { duration: 160ms; easing: ease-out; }
 
                 Text {
-                    width: parent.width - 8px;
-                    x: 4px;
+                    width: parent.width - 10px;
+                    x: 5px;
                     y: (parent.height - self.height) / 2;
                     text: ws.name;
-                    color: ws.active ? #ffffff : (ws-pill-touch.has-hover ? #f0f2f5 : #b8bec8);
+                    color: ws.active ? #ffffff : (ws-pill-touch.has-hover ? #ffffffd8 : #ffffff90);
                     font-size: 11px;
-                    font-weight: ws.active ? 600 : 400;
+                    font-weight: ws.active ? 600 : 500;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     overflow: elide;
+                    animate color { duration: 160ms; easing: ease-out; }
                 }
 
                 ws-pill-touch := TouchArea {
@@ -1325,21 +1323,21 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
-    // Top Control Bar (Classic Restrained Desktop Toolbar)
+    // Top Control Bar (Minimalist Floating Navigation Capsule)
     // ---------------------------------------------------------
     control-bar := Rectangle {
         x: (root.width - self.width) / 2;
-        y: root.navbar-hidden ? -60px : 14px;
+        y: root.navbar-hidden ? -60px : 18px;
         opacity: root.navbar-hidden ? 0.0 : 1.0;
-        width: root.workspace-renaming ? 684px : (root.workspace-count > 1 ? 644px : 612px);
-        height: 36px;
-        border-radius: 3px;
-        background: #1c1e22f0;
+        width: root.workspace-renaming ? 710px : (root.workspace-count > 1 ? 668px : 636px);
+        height: 40px;
+        border-radius: 20px;
+        background: #14161c78;
         border-width: 1px;
-        border-color: #3a3e46;
+        border-color: #ffffff1f;
 
-        animate y { duration: 180ms; easing: ease-out; }
-        animate opacity { duration: 150ms; easing: ease-out; }
+        animate y { duration: 220ms; easing: ease-out; }
+        animate opacity { duration: 180ms; easing: ease-out; }
 
         // Catch clicks on navbar background to cancel workspace rename if active
         TouchArea {
@@ -1354,130 +1352,133 @@ export component LauncherWindow inherits Window {
         }
 
         HorizontalLayout {
-            y: (parent.height - 26px) / 2;
-            height: 26px;
+            y: (parent.height - 30px) / 2;
+            height: 30px;
             alignment: center;
-            spacing: 4px;
+            spacing: 6px;
 
             // Active Workspace Title / Inline Rename + Delete Workspace Controls
-            if !root.workspace-renaming : HorizontalLayout {
-                spacing: 4px;
+            HorizontalLayout {
+                spacing: 0px;
                 alignment: center;
 
-                // Active Workspace Badge (click to rename inline)
-                Rectangle {
-                    height: 26px;
-                    width: 110px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 3px;
-                    background: ws-name-touch.has-hover ? #32363e : #262930;
-                    border-width: 1px;
-                    border-color: ws-name-touch.has-hover ? #5a606a : #3a3e46;
+                if !root.workspace-renaming : HorizontalLayout {
+                    spacing: 4px;
+                    alignment: center;
 
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 7px;
-                        spacing: 5px;
-                        alignment: center;
+                    // Active Workspace Badge (click to rename inline)
+                    Rectangle {
+                        height: 28px;
+                        width: 108px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 14px;
+                        background: ws-name-touch.has-hover ? #ffffff20 : #ffffff12;
+                        animate background { duration: 120ms; }
 
-                        Text {
-                            text: root.active-workspace-name;
-                            color: #f0f2f5;
-                            font-size: 12px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            y: (parent.height - self.height) / 2;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 5px;
+                            alignment: center;
+
+                            Text {
+                                text: root.active-workspace-name;
+                                color: #ffffff;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Rectangle {
+                                width: 11px;
+                                height: 11px;
+                                y: (parent.height - self.height) / 2;
+                                Image {
+                                    source: @image-url("../assets/icons/pencil.svg");
+                                    width: 100%;
+                                    height: 100%;
+                                    image-fit: contain;
+                                    opacity: 0.8;
+                                }
+                            }
                         }
 
-                        Rectangle {
-                            width: 11px;
-                            height: 11px;
-                            y: (parent.height - self.height) / 2;
-                            Image {
-                                source: @image-url("../assets/icons/pencil.svg");
-                                width: 100%;
-                                height: 100%;
-                                image-fit: contain;
-                                opacity: 0.8;
+                        ws-name-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.workspace-edit-name = root.active-workspace-name;
+                                root.workspace-renaming = true;
+                                ws-rename-input.focus();
+                                ws-rename-input.select-all();
                             }
                         }
                     }
 
-                    ws-name-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.workspace-edit-name = root.active-workspace-name;
-                            root.workspace-renaming = true;
-                            ws-rename-input.focus();
-                            ws-rename-input.select-all();
-                        }
-                    }
-                }
-
-                // Delete Workspace button (only available when > 1 workspace exists)
-                if root.workspace-count > 1 : Rectangle {
-                    width: 26px;
-                    height: 26px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 3px;
-                    background: ws-del-touch.has-hover ? #c42b1c : #262930;
-                    border-width: 1px;
-                    border-color: ws-del-touch.has-hover ? #e04332 : #3a3e46;
-
-                    Image {
-                        source: @image-url("../assets/icons/trash-2.svg");
-                        width: 13px;
-                        height: 13px;
-                        image-fit: contain;
-                        x: (parent.width - self.width) / 2;
+                    // Delete Workspace button (only available when > 1 workspace exists)
+                    if root.workspace-count > 1 : Rectangle {
+                        width: 28px;
+                        height: 28px;
                         y: (parent.height - self.height) / 2;
-                    }
-
-                    ws-del-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.delete-target-workspace-id = root.active-workspace-id;
-                            root.delete-target-workspace-name = root.active-workspace-name;
-                            root.confirm-delete-workspace-open = true;
-                        }
-                    }
-                }
-            }
-
-            // Inline Workspace Rename Field (Always mounted so .focus() and .select-all() work immediately)
-            Rectangle {
-                visible: root.workspace-renaming;
-                height: 26px;
-                width: root.workspace-renaming ? 176px : 0px;
-                y: (parent.height - self.height) / 2;
-                clip: true;
-
-                HorizontalLayout {
-                    spacing: 3px;
-                    alignment: start;
-
-                    // Traditional Windows Edit Box (white background, dark text, focus border, selection highlight)
-                    Rectangle {
-                        width: root.workspace-renaming ? 146px : 0px;
-                        height: 24px;
-                        y: (parent.height - self.height) / 2;
-                        background: #ffffff;
+                        border-radius: 14px;
+                        background: ws-del-touch.has-hover ? #e0383888 : #ffffff14;
                         border-width: 1px;
-                        border-color: ws-rename-input.has-focus ? #0078d4 : #7a7a7a;
-                        border-radius: 2px;
-                        clip: true;
+                        border-color: ws-del-touch.has-hover ? #e03838cc : transparent;
+                        animate background { duration: 120ms; }
+
+                        Image {
+                            source: @image-url("../assets/icons/trash-2.svg");
+                            width: 13px;
+                            height: 13px;
+                            image-fit: contain;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        ws-del-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.delete-target-workspace-id = root.active-workspace-id;
+                                root.delete-target-workspace-name = root.active-workspace-name;
+                                root.confirm-delete-workspace-open = true;
+                            }
+                        }
+                    }
+                }
+
+                // Inline Workspace Rename Field
+                Rectangle {
+                    visible: root.workspace-renaming;
+                    height: 32px;
+                    width: root.workspace-renaming ? 176px : 0px;
+                    y: (parent.height - self.height) / 2;
+                    background: #0f172aee;
+                    border-width: root.workspace-renaming ? 2px : 0px;
+                    border-color: #38bdf8;
+                    border-radius: 8px;
+                    clip: true;
+
+                    // Absorb clicks inside the input box so they don't trigger outside-cancel
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: root.workspace-renaming ? 8px : 0px;
+                        padding-right: root.workspace-renaming ? 4px : 0px;
+                        spacing: root.workspace-renaming ? 4px : 0px;
+                        alignment: center;
 
                         ws-rename-input := TextInput {
-                            x: 6px;
-                            width: parent.width - 12px;
-                            height: parent.height;
+                            width: root.workspace-renaming ? 134px : 0px;
                             text <=> root.workspace-edit-name;
-                            color: #000000;
-                            selection-background-color: #0078d4;
+                            color: #ffffff;
+                            selection-background-color: #0284c7;
                             selection-foreground-color: #ffffff;
-                            font-size: 12px;
-                            font-weight: 400;
+                            font-size: 13px;
+                            font-weight: 600;
                             vertical-alignment: center;
                             single-line: true;
                             accepted => {
@@ -1500,58 +1501,56 @@ export component LauncherWindow inherits Window {
                                 reject
                             }
                         }
-                    }
 
-                    // Rectangular OK/Check button to confirm workspace rename
-                    Rectangle {
-                        width: root.workspace-renaming ? 26px : 0px;
-                        height: 24px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 2px;
-                        background: ws-confirm-touch.has-hover ? #0078d4 : #262930;
-                        border-width: 1px;
-                        border-color: ws-confirm-touch.has-hover ? #2899f5 : #3a3e46;
-
-                        Image {
-                            source: @image-url("../assets/icons/check.svg");
-                            width: 13px;
-                            height: 13px;
-                            image-fit: contain;
-                            x: (parent.width - self.width) / 2;
+                        // Minimal transparent Check button to confirm workspace rename
+                        Rectangle {
+                            width: root.workspace-renaming ? 24px : 0px;
+                            height: 24px;
                             y: (parent.height - self.height) / 2;
-                        }
+                            border-radius: 6px;
+                            background: ws-confirm-touch.has-hover ? #ffffff22 : transparent;
 
-                        ws-confirm-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                let trimmed = root.workspace-edit-name;
-                                if (trimmed != "") {
-                                    root.rename-workspace(root.active-workspace-id, trimmed);
-                                } else {
-                                    root.workspace-edit-name = root.active-workspace-name;
+                            Image {
+                                source: @image-url("../assets/icons/check.svg");
+                                width: 13px;
+                                height: 13px;
+                                image-fit: contain;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            ws-confirm-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    let trimmed = root.workspace-edit-name;
+                                    if (trimmed != "") {
+                                        root.rename-workspace(root.active-workspace-id, trimmed);
+                                    } else {
+                                        root.workspace-edit-name = root.active-workspace-name;
+                                    }
+                                    root.workspace-renaming = false;
+                                    key-handler.focus();
                                 }
-                                root.workspace-renaming = false;
-                                key-handler.focus();
                             }
                         }
                     }
                 }
             }
 
-            // Simple 1px vertical separator
+            // Subtle vertical separator
             Rectangle {
                 width: 1px;
-                height: 18px;
+                height: 20px;
                 y: (parent.height - self.height) / 2;
-                background: #3a3e46;
+                background: #ffffff28;
             }
 
             // Add App Button
             PillButton {
                 icon: @image-url("../assets/icons/plus.svg");
                 text: "Add App";
-                icon-size: 13px;
-                btn-height: 26px;
+                icon-size: 14px;
+                btn-height: 32px;
                 clicked => {
                     if (root.workspace-renaming) {
                         root.workspace-edit-name = root.active-workspace-name;
@@ -1565,8 +1564,8 @@ export component LauncherWindow inherits Window {
             PillButton {
                 icon: @image-url("../assets/icons/folder-plus.svg");
                 text: "New Group";
-                icon-size: 13px;
-                btn-height: 26px;
+                icon-size: 15px;
+                btn-height: 32px;
                 clicked => {
                     if (root.workspace-renaming) {
                         root.workspace-edit-name = root.active-workspace-name;
@@ -1580,8 +1579,8 @@ export component LauncherWindow inherits Window {
             PillButton {
                 icon: @image-url("../assets/icons/layout-grid-plus.svg");
                 text: "New Workspace";
-                icon-size: 13px;
-                btn-height: 26px;
+                icon-size: 14px;
+                btn-height: 32px;
                 clicked => {
                     if (root.workspace-renaming) {
                         root.workspace-edit-name = root.active-workspace-name;
@@ -1599,7 +1598,7 @@ export component LauncherWindow inherits Window {
                 text: root.edit-mode ? "Done" : "Edit";
                 active: root.edit-mode;
                 icon-size: 13px;
-                btn-height: 26px;
+                btn-height: 32px;
                 clicked => {
                     if (root.workspace-renaming) {
                         root.workspace-edit-name = root.active-workspace-name;
@@ -1615,7 +1614,7 @@ export component LauncherWindow inherits Window {
                 icon: @image-url("../assets/icons/chevron-up.svg");
                 text: "Hide";
                 icon-size: 13px;
-                btn-height: 26px;
+                btn-height: 32px;
                 clicked => {
                     if (root.workspace-renaming) {
                         root.workspace-edit-name = root.active-workspace-name;
@@ -1632,7 +1631,7 @@ export component LauncherWindow inherits Window {
         x: (root.width - 200px) / 2;
         y: 0px;
         width: 200px;
-        height: 44px;
+        height: 48px;
 
         top-reveal-touch := TouchArea {
             width: 100%;
@@ -1641,17 +1640,17 @@ export component LauncherWindow inherits Window {
 
         show-btn := Rectangle {
             x: (parent.width - self.width) / 2;
-            y: (top-reveal-touch.has-hover || show-touch.has-hover) ? 8px : -32px;
-            width: 76px;
-            height: 24px;
-            border-radius: 3px;
-            background: #1c1e22f0;
+            y: (top-reveal-touch.has-hover || show-touch.has-hover) ? 10px : -36px;
+            width: 82px;
+            height: 28px;
+            border-radius: 14px;
+            background: #14161c78;
             border-width: 1px;
-            border-color: #3a3e46;
+            border-color: #ffffff1f;
             opacity: (top-reveal-touch.has-hover || show-touch.has-hover) ? 1.0 : 0.0;
 
-            animate y { duration: 150ms; easing: ease-out; }
-            animate opacity { duration: 120ms; easing: ease-out; }
+            animate y { duration: 180ms; easing: ease-out; }
+            animate opacity { duration: 150ms; easing: ease-out; }
 
             HorizontalLayout {
                 alignment: center;
@@ -1671,9 +1670,9 @@ export component LauncherWindow inherits Window {
 
                 Text {
                     text: "Show";
-                    color: #f0f2f5;
+                    color: #ffffff;
                     font-size: 12px;
-                    font-weight: 400;
+                    font-weight: 500;
                     vertical-alignment: center;
                     y: (parent.height - self.height) / 2;
                 }
@@ -1689,7 +1688,7 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
-    // Delete Workspace Confirmation Dialog (Classic Desktop Style)
+    // Delete Workspace Confirmation Modal
     // ---------------------------------------------------------
     if root.confirm-delete-workspace-open : Rectangle {
         width: root.width;
@@ -1706,14 +1705,14 @@ export component LauncherWindow inherits Window {
         }
 
         Rectangle {
-            width: 376px;
-            height: 162px;
+            width: 380px;
+            height: 176px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 4px;
-            background: #202328fc;
-            border-width: 1px;
-            border-color: #454a54;
+            border-radius: 24px;
+            background: #181b24f2;
+            border-width: 1.5px;
+            border-color: #ffffff38;
 
             // Absorb clicks inside dialog box
             TouchArea {
@@ -1722,43 +1721,40 @@ export component LauncherWindow inherits Window {
             }
 
             VerticalLayout {
-                padding-top: 16px;
-                padding-bottom: 16px;
-                padding-left: 20px;
-                padding-right: 20px;
-                spacing: 10px;
+                padding-top: 22px;
+                padding-bottom: 20px;
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 12px;
                 alignment: space-between;
 
                 Text {
-                    text: "Delete Workspace";
+                    text: "Delete Workspace?";
                     color: #ffffff;
-                    font-size: 14px;
-                    font-weight: 600;
-                    horizontal-alignment: left;
-                }
-
-                Rectangle {
-                    height: 1px;
-                    background: #363a42;
+                    font-size: 18px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
                 }
 
                 Text {
                     text: "Remove \"" + root.delete-target-workspace-name + "\"? Applications will not be uninstalled from Windows.";
-                    color: #d0d4dc;
+                    color: #cbd5e1;
                     font-size: 12px;
-                    horizontal-alignment: left;
+                    horizontal-alignment: center;
                     wrap: word-wrap;
                 }
 
                 HorizontalLayout {
-                    alignment: end;
-                    spacing: 8px;
+                    alignment: center;
+                    spacing: 12px;
 
                     PillButton {
                         has-icon: false;
                         text: "Cancel";
-                        btn-height: 26px;
-                        h-padding: 16px;
+                        btn-height: 32px;
+                        h-padding: 18px;
+                        idle-bg: #ffffff1f;
+                        hover-bg: #ffffff38;
                         clicked => {
                             root.confirm-delete-workspace-open = false;
                         }
@@ -1766,13 +1762,12 @@ export component LauncherWindow inherits Window {
 
                     PillButton {
                         icon: @image-url("../assets/icons/trash-2.svg");
-                        text: "Delete";
-                        icon-size: 12px;
-                        btn-height: 26px;
+                        text: "Delete Workspace";
+                        icon-size: 13px;
+                        btn-height: 32px;
                         h-padding: 14px;
-                        idle-bg: #c42b1c;
-                        hover-bg: #d83b2a;
-                        border-col: #e04332;
+                        idle-bg: #e03838dd;
+                        hover-bg: #f04848;
                         clicked => {
                             let target-id = root.delete-target-workspace-id;
                             root.confirm-delete-workspace-open = false;
@@ -1787,7 +1782,7 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
-    // Group Modal Overlay (Restrained Rectangular Desktop Window)
+    // Group Modal Overlay (Stable, Flicker-free Frosted Glass)
     // ---------------------------------------------------------
     if root.modal-open : Rectangle {
         width: root.width;
@@ -1812,18 +1807,19 @@ export component LauncherWindow inherits Window {
             }
         }
 
-        // Modal Container (Clean rectangular desktop container)
+        // Modal Container (iPadOS folder style)
         modal-box := Rectangle {
             width: Math.min(580px, root.width - 48px);
             height: Math.min(520px, root.height - 80px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 4px;
+            border-radius: 32px;
             clip: true;
 
-            background: #1e2126f8;
-            border-width: 1px;
-            border-color: #454a54;
+            // Stable rich frosted glass container
+            background: #181b24f0;
+            border-width: 1.5px;
+            border-color: #ffffff38;
 
             // Clicking outside rename input inside modal cancels rename without closing modal
             modal-absorb-touch := TouchArea {
@@ -1838,11 +1834,11 @@ export component LauncherWindow inherits Window {
             }
 
             VerticalLayout {
-                padding-top: 18px;
-                padding-bottom: 20px;
-                padding-left: 24px;
-                padding-right: 24px;
-                spacing: 12px;
+                padding-top: 24px;
+                padding-bottom: 24px;
+                padding-left: 28px;
+                padding-right: 28px;
+                spacing: 16px;
 
                 // Header Row: Group Name / Rename + Action Buttons + Close
                 HorizontalLayout {
@@ -1850,35 +1846,36 @@ export component LauncherWindow inherits Window {
 
                     // Group Title / Rename Input
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 0px;
                         alignment: start;
 
                         if !root.modal-renaming : HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 10px;
                             alignment: start;
 
                             Text {
                                 text: root.modal-group-name;
                                 color: #ffffff;
-                                font-size: 16px;
-                                font-weight: 600;
+                                font-size: 22px;
+                                font-weight: 700;
                                 vertical-alignment: center;
                             }
 
-                            // Rename pencil icon button (rectangular desktop button)
+                            // Rename pencil icon button
                             Rectangle {
-                                width: 26px;
-                                height: 26px;
+                                width: 30px;
+                                height: 30px;
                                 y: (parent.height - self.height) / 2;
-                                border-radius: 3px;
-                                background: rename-touch.has-hover ? #32363e : #262930;
+                                border-radius: 15px;
+                                background: rename-touch.has-hover ? #ffffff2e : #ffffff14;
                                 border-width: 1px;
-                                border-color: rename-touch.has-hover ? #5a606a : #3a3e46;
+                                border-color: rename-touch.has-hover ? #ffffff55 : transparent;
+                                animate background { duration: 120ms; }
 
                                 Image {
                                     source: @image-url("../assets/icons/pencil.svg");
-                                    width: 13px;
-                                    height: 13px;
+                                    width: 14px;
+                                    height: 14px;
                                     image-fit: contain;
                                     x: (parent.width - self.width) / 2;
                                     y: (parent.height - self.height) / 2;
@@ -1895,39 +1892,41 @@ export component LauncherWindow inherits Window {
                             }
                         }
 
-                        // Inline Group Rename Input (Always mounted when modal is open so .focus() and .select-all() work)
-                        Rectangle {
+                        HorizontalLayout {
                             visible: root.modal-renaming;
-                            height: 28px;
-                            width: root.modal-renaming ? 228px : 0px;
-                            y: (parent.height - self.height) / 2;
-                            clip: true;
+                            width: root.modal-renaming ? 236px : 0px;
+                            spacing: root.modal-renaming ? 8px : 0px;
+                            alignment: start;
 
-                            HorizontalLayout {
-                                spacing: 4px;
-                                alignment: start;
+                            // Distinct editable text input with clear focus ring
+                            Rectangle {
+                                height: 36px;
+                                width: root.modal-renaming ? 236px : 0px;
+                                background: #0f172aee;
+                                border-width: root.modal-renaming ? 2px : 0px;
+                                border-color: #38bdf8;
+                                border-radius: 8px;
+                                clip: true;
 
-                                // Traditional Windows Edit Box (white background, dark text, focus border, selection highlight)
-                                Rectangle {
-                                    width: root.modal-renaming ? 196px : 0px;
-                                    height: 26px;
-                                    y: (parent.height - self.height) / 2;
-                                    background: #ffffff;
-                                    border-width: 1px;
-                                    border-color: rename-input.has-focus ? #0078d4 : #7a7a7a;
-                                    border-radius: 2px;
-                                    clip: true;
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: root.modal-renaming ? 10px : 0px;
+                                    padding-right: root.modal-renaming ? 6px : 0px;
+                                    spacing: root.modal-renaming ? 6px : 0px;
+                                    alignment: center;
 
                                     rename-input := TextInput {
-                                        x: 6px;
-                                        width: parent.width - 12px;
-                                        height: parent.height;
+                                        width: root.modal-renaming ? 190px : 0px;
                                         text <=> root.modal-edit-name;
-                                        color: #000000;
-                                        selection-background-color: #0078d4;
+                                        color: #ffffff;
+                                        selection-background-color: #0284c7;
                                         selection-foreground-color: #ffffff;
-                                        font-size: 13px;
-                                        font-weight: 400;
+                                        font-size: 16px;
+                                        font-weight: 600;
                                         vertical-alignment: center;
                                         single-line: true;
                                         accepted => {
@@ -1950,38 +1949,37 @@ export component LauncherWindow inherits Window {
                                             reject
                                         }
                                     }
-                                }
 
-                                // Rectangular confirm check button
-                                Rectangle {
-                                    width: root.modal-renaming ? 26px : 0px;
-                                    height: 26px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 2px;
-                                    background: confirm-touch.has-hover ? #0078d4 : #262930;
-                                    border-width: 1px;
-                                    border-color: confirm-touch.has-hover ? #2899f5 : #3a3e46;
-
-                                    Image {
-                                        source: @image-url("../assets/icons/check.svg");
-                                        width: 13px;
-                                        height: 13px;
-                                        image-fit: contain;
-                                        x: (parent.width - self.width) / 2;
+                                    // Minimal transparent confirm check button (no colored/green background)
+                                    Rectangle {
+                                        width: root.modal-renaming ? 26px : 0px;
+                                        height: 26px;
                                         y: (parent.height - self.height) / 2;
-                                    }
+                                        border-radius: 6px;
+                                        background: confirm-touch.has-hover ? #ffffff22 : transparent;
+                                        animate background { duration: 100ms; }
 
-                                    confirm-touch := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            let trimmed = root.modal-edit-name;
-                                            if (trimmed != "") {
-                                                root.rename-active-group(trimmed);
-                                            } else {
-                                                root.modal-edit-name = root.modal-group-name;
+                                        Image {
+                                            source: @image-url("../assets/icons/check.svg");
+                                            width: 14px;
+                                            height: 14px;
+                                            image-fit: contain;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+
+                                        confirm-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                let trimmed = root.modal-edit-name;
+                                                if (trimmed != "") {
+                                                    root.rename-active-group(trimmed);
+                                                } else {
+                                                    root.modal-edit-name = root.modal-group-name;
+                                                }
+                                                root.modal-renaming = false;
+                                                key-handler.focus();
                                             }
-                                            root.modal-renaming = false;
-                                            key-handler.focus();
                                         }
                                     }
                                 }
@@ -1991,7 +1989,7 @@ export component LauncherWindow inherits Window {
 
                     // Header Right: Action Buttons and Close
                     HorizontalLayout {
-                        spacing: 6px;
+                        spacing: 10px;
                         alignment: end;
 
                         // Add App to this group
@@ -1999,8 +1997,9 @@ export component LauncherWindow inherits Window {
                             icon: @image-url("../assets/icons/plus.svg");
                             text: "Add App";
                             icon-size: 13px;
-                            btn-height: 26px;
+                            btn-height: 30px;
                             h-padding: 10px;
+                            idle-bg: #ffffff1c;
                             clicked => { root.add-app-to-group-clicked(root.modal-group-id); }
                         }
 
@@ -2009,25 +2008,26 @@ export component LauncherWindow inherits Window {
                             icon: @image-url("../assets/icons/folder-minus.svg");
                             text: "Ungroup";
                             icon-size: 13px;
-                            btn-height: 26px;
+                            btn-height: 30px;
                             h-padding: 10px;
-                            hover-bg: #c42b1c;
+                            idle-bg: #ffffff1c;
+                            hover-bg: #e74c3c66;
                             clicked => { root.delete-active-group(); }
                         }
 
                         // Close Modal Button
                         Rectangle {
-                            width: 26px;
-                            height: 26px;
-                            border-radius: 3px;
-                            background: close-touch.has-hover ? #c42b1c : #262930;
+                            width: 30px;
+                            height: 30px;
+                            border-radius: 15px;
+                            background: close-touch.has-hover ? #ffffff3c : #ffffff1f;
                             border-width: 1px;
-                            border-color: close-touch.has-hover ? #e04332 : #3a3e46;
+                            border-color: #ffffff28;
 
                             Image {
                                 source: @image-url("../assets/icons/x.svg");
-                                width: 13px;
-                                height: 13px;
+                                width: 14px;
+                                height: 14px;
                                 image-fit: contain;
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
@@ -2039,12 +2039,6 @@ export component LauncherWindow inherits Window {
                             }
                         }
                     }
-                }
-
-                // 1px Header Divider Line
-                Rectangle {
-                    height: 1px;
-                    background: #363a42;
                 }
 
                 // Inner Grid of Apps
