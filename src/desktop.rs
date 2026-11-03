@@ -14,25 +14,35 @@
 //! never covers the full monitor, so Wallpaper Engine's "pause when another
 //! application is maximized / fullscreen" rules are not triggered.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmIsCompositionEnabled, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, SetWindowSubclass,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GW_HWNDPREV, GetClassNameW, GetWindow,
     GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, IsZoomed, RegisterWindowMessageW, SC_MAXIMIZE,
     SC_MINIMIZE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
-    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, w};
 
 use crate::log;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static DROP_HANDLER: OnceLock<Box<dyn Fn(Vec<PathBuf>) + Send + Sync>> = OnceLock::new();
+
+pub fn on_file_drop(handler: impl Fn(Vec<PathBuf>) + Send + Sync + 'static) {
+    let _ = DROP_HANDLER.set(Box::new(handler));
+}
 
 pub fn enable_dpi_awareness() {
     // winit does the same later; doing it first makes the work-area query
@@ -76,6 +86,8 @@ pub fn attach(hwnd: HWND) {
         );
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+
+        DragAcceptFiles(hwnd, true);
 
         if !SetWindowSubclass(hwnd, Some(subclass_proc), 1, 0).as_bool() {
             log!("desktop: SetWindowSubclass failed");
@@ -202,6 +214,32 @@ unsafe extern "system" fn subclass_proc(
                 let r = DefSubclassProc(hwnd, msg, wparam, lparam);
                 reposition(hwnd, false);
                 return r;
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut _);
+                let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
+                let mut paths = Vec::new();
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None) as usize;
+                    if len > 0 {
+                        let mut buf = vec![0u16; len + 1];
+                        DragQueryFileW(hdrop, i, Some(&mut buf));
+                        let s = String::from_utf16_lossy(&buf[..len]);
+                        let p = PathBuf::from(s);
+                        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                            if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk") {
+                                paths.push(p);
+                            }
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+                if !paths.is_empty() {
+                    if let Some(handler) = DROP_HANDLER.get() {
+                        handler(paths);
+                    }
+                }
+                return LRESULT(0);
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 // Explorer restarted: desktop windows were re-created.

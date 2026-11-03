@@ -1,0 +1,87 @@
+// Tests for Application Management, Grouping, Persistence, and Icon Extraction
+
+#[test]
+fn test_config_crud() {
+    let mut cfg = grid_launcher::config::LauncherConfig {
+        version: 2,
+        apps: Vec::new(),
+        groups: Vec::new(),
+        order: Vec::new(),
+    };
+
+    // 1. Add app
+    let app1 = grid_launcher::config::AppRecord {
+        id: "app-test1".to_string(),
+        name: "Test App 1".to_string(),
+        target: "C:\\Windows\\notepad.exe".to_string(),
+        arguments: String::new(),
+        working_dir: String::new(),
+        icon_file: None,
+        full_bleed: false,
+        group_id: None,
+    };
+    assert!(cfg.add_app(app1));
+    assert_eq!(cfg.apps.len(), 1);
+    assert_eq!(cfg.order.len(), 1);
+
+    // Prevent duplicate
+    let app1_dup = grid_launcher::config::AppRecord {
+        id: "app-test1-other".to_string(),
+        name: "Test App Duplicate".to_string(),
+        target: "C:\\Windows\\notepad.exe".to_string(),
+        arguments: String::new(),
+        working_dir: String::new(),
+        icon_file: None,
+        full_bleed: false,
+        group_id: None,
+    };
+    assert!(!cfg.add_app(app1_dup)); // rejected duplicate target
+    assert_eq!(cfg.apps.len(), 1);
+
+    // 2. Create group
+    let gid = cfg.create_group("Productivity");
+    assert_eq!(cfg.groups.len(), 1);
+    assert_eq!(cfg.groups[0].name, "Productivity");
+    assert!(cfg.order.contains(&format!("group:{gid}")));
+
+    // 3. Move app into group
+    assert!(cfg.move_app_to_group("app-test1", Some(gid.clone())));
+    assert_eq!(cfg.apps[0].group_id.as_deref(), Some(gid.as_str()));
+    // In order, only top-level items exist
+    assert!(!cfg.order.contains(&"app:app-test1".to_string()));
+    assert!(cfg.order.contains(&format!("group:{gid}")));
+
+    // 4. Rename group
+    assert!(cfg.rename_group(&gid, "Office & Tools"));
+    assert_eq!(cfg.groups[0].name, "Office & Tools");
+
+    // 5. Delete group -> ensure apps inside are NOT deleted, but returned to main screen!
+    assert!(cfg.delete_group(&gid));
+    assert_eq!(cfg.groups.len(), 0);
+    assert_eq!(cfg.apps.len(), 1);
+    assert!(cfg.apps[0].group_id.is_none());
+    assert!(cfg.order.contains(&"app:app-test1".to_string()));
+
+    // 6. Remove app -> ensure launcher metadata is removed, but file remains
+    assert!(cfg.remove_app("app-test1"));
+    assert_eq!(cfg.apps.len(), 0);
+    assert_eq!(cfg.order.len(), 0);
+}
+
+#[test]
+fn test_add_from_path() {
+    let notepad = std::path::Path::new("C:\\Windows\\notepad.exe");
+    if notepad.exists() {
+        let rec = grid_launcher::apps::add_from_path(notepad, None).expect("failed to add notepad.exe");
+        assert_eq!(rec.name.to_lowercase(), "notepad");
+        assert!(rec.icon_file.is_some());
+    }
+
+    let lnk = std::path::Path::new("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Adobe Photoshop CC 2019.lnk");
+    if lnk.exists() {
+        let rec = grid_launcher::apps::add_from_path(lnk, None).expect("failed to add .lnk shortcut");
+        assert!(rec.name.contains("Photoshop"));
+        assert!(rec.icon_file.is_some());
+        assert!(rec.full_bleed); // Photoshop is full bleed
+    }
+}

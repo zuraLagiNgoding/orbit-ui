@@ -37,11 +37,11 @@ pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("GridLauncher"))
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub fn cache_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("cache"))
 }
 
-fn icon_file_name(id: &str) -> String {
+pub fn icon_file_name(id: &str) -> String {
     // FNV-1a 64-bit: stable across runs and Rust versions.
     let mut h: u64 = 0xcbf29ce484222325;
     for b in id.as_bytes() {
@@ -80,6 +80,7 @@ pub fn load() -> Vec<AppPayload> {
         .collect()
 }
 
+#[allow(dead_code)]
 pub fn save(apps: &[AppPayload]) {
     let Some(dir) = cache_dir() else { return };
     let icons_dir = dir.join("icons");
@@ -134,7 +135,7 @@ pub fn save(apps: &[AppPayload]) {
     }
 }
 
-fn read_png(path: &PathBuf) -> Option<IconData> {
+pub fn read_png(path: &PathBuf) -> Option<IconData> {
     let file = fs::File::open(path).ok()?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -148,7 +149,7 @@ fn read_png(path: &PathBuf) -> Option<IconData> {
     Some(IconData { width: info.width, height: info.height, rgba: buf })
 }
 
-fn write_png(path: &PathBuf, icon: &IconData) -> Result<(), Box<dyn std::error::Error>> {
+pub fn write_png(path: &PathBuf, icon: &IconData) -> Result<(), Box<dyn std::error::Error>> {
     let file = fs::File::create(path)?;
     let mut encoder = png::Encoder::new(BufWriter::new(file), icon.width, icon.height);
     encoder.set_color(png::ColorType::Rgba);

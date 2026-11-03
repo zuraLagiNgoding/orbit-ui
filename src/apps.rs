@@ -6,6 +6,8 @@
 //! can be launched through its parsing name.
 
 use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use windows::Win32::Foundation::SIZE;
@@ -14,18 +16,21 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
 };
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    BHID_EnumItems, Common::COMDLG_FILTERSPEC, FOLDERID_AppsFolder, FileOpenDialog,
+    IEnumShellItems, IFileOpenDialog, IShellItem, IShellItemImageFactory, IShellLinkW,
     KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SHCreateItemFromParsingName,
-    SHELLEXECUTEINFOW, SHGetIDListFromObject, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY, ShellExecuteExW,
+    SHELLEXECUTEINFOW, SHGetIDListFromObject, SHGetKnownFolderItem, SIGDN, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY, ShellExecuteExW, ShellLink,
+    FOS_FILEMUSTEXIST,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+use crate::config::AppRecord;
 use crate::log;
 
 /// Requested icon edge length in physical pixels. 192 px stays crisp for an
@@ -64,6 +69,7 @@ impl Drop for ComGuard {
 
 /// Background worker: emits app lists through `send` as they become available
 /// (cache → discovered names → names with fresh icons) and updates the cache.
+#[allow(dead_code)]
 pub fn refresh_worker(send: impl Fn(Vec<AppPayload>)) {
     let started = std::time::Instant::now();
     let cached = crate::cache::load();
@@ -341,7 +347,222 @@ fn trim_to_content(icon: IconData) -> IconData {
     IconData { width: side as u32, height: side as u32, rgba: out }
 }
 
-/// Launch an app by its AppsFolder parsing name. Runs on a short-lived thread
+pub fn extract_icon_from_path(path: &Path) -> windows::core::Result<(IconData, bool)> {
+    let _com = ComGuard::init();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
+        extract_icon(&item)
+    }
+}
+
+pub struct ShortcutInfo {
+    pub target_path: PathBuf,
+    pub arguments: String,
+    pub working_dir: PathBuf,
+    pub description: String,
+}
+
+pub fn resolve_shortcut(path: &Path) -> ShortcutInfo {
+    let _com = ComGuard::init();
+    unsafe {
+        if let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+            if let Ok(persist) = link.cast::<IPersistFile>() {
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                if persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_ok() {
+                    let mut target_buf = [0u16; 1024];
+                    let _ = link.GetPath(&mut target_buf, std::ptr::null_mut(), 0);
+                    let target_str = String::from_utf16_lossy(&target_buf);
+                    let target_trimmed = target_str.trim_matches('\0').trim();
+
+                    let mut args_buf = [0u16; 1024];
+                    let _ = link.GetArguments(&mut args_buf);
+                    let args_str = String::from_utf16_lossy(&args_buf);
+
+                    let mut dir_buf = [0u16; 1024];
+                    let _ = link.GetWorkingDirectory(&mut dir_buf);
+                    let dir_str = String::from_utf16_lossy(&dir_buf);
+
+                    let mut desc_buf = [0u16; 1024];
+                    let _ = link.GetDescription(&mut desc_buf);
+                    let desc_str = String::from_utf16_lossy(&desc_buf);
+
+                    let target_path = if !target_trimmed.is_empty() {
+                        PathBuf::from(target_trimmed)
+                    } else {
+                        path.to_path_buf()
+                    };
+
+                    return ShortcutInfo {
+                        target_path,
+                        arguments: args_str.trim_matches('\0').trim().to_string(),
+                        working_dir: PathBuf::from(dir_str.trim_matches('\0').trim()),
+                        description: desc_str.trim_matches('\0').trim().to_string(),
+                    };
+                }
+            }
+        }
+    }
+    ShortcutInfo {
+        target_path: path.to_path_buf(),
+        arguments: String::new(),
+        working_dir: PathBuf::new(),
+        description: String::new(),
+    }
+}
+
+pub fn pick_application_file(owner: windows::Win32::Foundation::HWND) -> Option<PathBuf> {
+    let _com = ComGuard::init();
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter = [
+            COMDLG_FILTERSPEC {
+                pszName: windows::core::w!("Applications & Shortcuts (*.exe, *.lnk)"),
+                pszSpec: windows::core::w!("*.exe;*.lnk"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: windows::core::w!("All Files (*.*)"),
+                pszSpec: windows::core::w!("*.*"),
+            },
+        ];
+        let _ = dialog.SetFileTypes(&filter);
+        let _ = dialog.SetTitle(windows::core::w!("Select Application or Shortcut"));
+        let _ = dialog.SetOptions(FOS_FILEMUSTEXIST);
+        if dialog.Show(Some(owner)).is_ok() {
+            let item = dialog.GetResult().ok()?;
+            let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = p.to_string().ok()?;
+            CoTaskMemFree(Some(p.0 as _));
+            let path = PathBuf::from(s);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub fn add_from_path(path: &Path, group_id: Option<String>) -> Result<AppRecord, String> {
+    let _com = ComGuard::init();
+    if !path.exists() {
+        return Err(format!("File does not exist: {}", path.display()));
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if ext != "exe" && ext != "lnk" {
+        return Err("Selected file is not an executable (.exe) or shortcut (.lnk)".to_string());
+    }
+
+    let is_lnk = ext == "lnk";
+    let shortcut_info = if is_lnk {
+        resolve_shortcut(path)
+    } else {
+        ShortcutInfo {
+            target_path: path.to_path_buf(),
+            arguments: String::new(),
+            working_dir: path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+            description: String::new(),
+        }
+    };
+
+    let name = if !shortcut_info.description.is_empty() {
+        shortcut_info.description.clone()
+    } else {
+        path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Application".to_string())
+    };
+
+    // Extract icon: try shortcut path first, then target path
+    let icon_res = extract_icon_from_path(path)
+        .or_else(|_| extract_icon_from_path(&shortcut_info.target_path));
+
+    let (icon_data, full_bleed) = match icon_res {
+        Ok(pair) => pair,
+        Err(e) => return Err(format!("Failed to extract icon for {}: {e}", path.display())),
+    };
+
+    // Generate stable ID from path
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let app_id = format!("app-{h:012x}");
+    let icon_name = crate::cache::icon_file_name(&app_id);
+
+    // Save extracted icon into cache
+    if let Some(icons_dir) = crate::cache::cache_dir().map(|d| d.join("icons")) {
+        let _ = std::fs::create_dir_all(&icons_dir);
+        let icon_path = icons_dir.join(&icon_name);
+        if let Err(e) = crate::cache::write_png(&icon_path, &icon_data) {
+            log!("add_app: warning: failed to write icon PNG: {e}");
+        }
+    }
+
+    Ok(AppRecord {
+        id: app_id,
+        name,
+        target: path.to_string_lossy().to_string(),
+        arguments: shortcut_info.arguments,
+        working_dir: shortcut_info.working_dir.to_string_lossy().to_string(),
+        icon_file: Some(icon_name),
+        full_bleed,
+        group_id,
+    })
+}
+
+pub fn launch_record(record: &AppRecord) {
+    let rec = record.clone();
+    std::thread::spawn(move || {
+        let Some(_com) = ComGuard::init() else { return };
+        if let Err(e) = launch_record_blocking(&rec) {
+            log!("launch: failed for '{}': {e}", rec.name);
+        } else {
+            log!("launch: '{}'", rec.name);
+        }
+    });
+}
+
+fn launch_record_blocking(record: &AppRecord) -> windows::core::Result<()> {
+    let target = &record.target;
+    // Check if target is a shell:AppsFolder item
+    if target.starts_with("shell:AppsFolder\\") || (!target.ends_with(".exe") && !target.ends_with(".lnk") && (target.contains('!') || target.contains('{'))) {
+        let clean_id = target.strip_prefix("shell:AppsFolder\\").unwrap_or(target);
+        return launch_blocking(clean_id);
+    }
+
+    let path = Path::new(target);
+    if !path.exists() {
+        log!("launch: target not found on disk: {target}");
+        return Err(windows::core::Error::from_win32());
+    }
+
+    unsafe {
+        let target_wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        let args_wide: Vec<u16> = if record.arguments.is_empty() {
+            Vec::new()
+        } else {
+            record.arguments.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let dir_wide: Vec<u16> = if record.working_dir.is_empty() {
+            Vec::new()
+        } else {
+            record.working_dir.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI,
+            lpFile: PCWSTR(target_wide.as_ptr()),
+            lpParameters: if args_wide.is_empty() { PCWSTR::null() } else { PCWSTR(args_wide.as_ptr()) },
+            lpDirectory: if dir_wide.is_empty() { PCWSTR::null() } else { PCWSTR(dir_wide.as_ptr()) },
+            lpVerb: PCWSTR::null(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info)
+    }
+}
+
+/// Launch an app by its AppsFolder parsing name or ID. Runs on a short-lived thread
 /// so the UI never blocks on the shell.
 pub fn launch(id: String) {
     std::thread::spawn(move || {
