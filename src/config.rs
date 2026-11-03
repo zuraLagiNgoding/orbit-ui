@@ -213,6 +213,76 @@ impl LauncherConfig {
             false
         }
     }
+
+    /// Reorders items in `self.order` from `from_index` to `to_index`.
+    pub fn reorder_items(&mut self, from_index: usize, to_index: usize) -> bool {
+        if from_index >= self.order.len() || to_index >= self.order.len() || from_index == to_index {
+            return false;
+        }
+        let item = self.order.remove(from_index);
+        let dest = to_index.min(self.order.len());
+        self.order.insert(dest, item);
+        save(self);
+        true
+    }
+
+    /// Creates a new group containing both `app1_id` and `app2_id`.
+    /// The new group takes the position of `app2_id` in `self.order`.
+    pub fn group_two_apps(&mut self, app1_id: &str, app2_id: &str) -> Option<String> {
+        if app1_id == app2_id {
+            return None;
+        }
+        // Verify both apps exist
+        let app1_exists = self.apps.iter().any(|a| a.id == app1_id);
+        let app2_exists = self.apps.iter().any(|a| a.id == app2_id);
+        if !app1_exists || !app2_exists {
+            return None;
+        }
+
+        let count = self.groups.len() + 1;
+        let group_name = format!("Folder {count}");
+        let gid = self.create_group(&group_name);
+
+        // Assign both apps to the new group
+        for app in &mut self.apps {
+            if app.id == app1_id || app.id == app2_id {
+                app.group_id = Some(gid.clone());
+            }
+        }
+
+        // Adjust order: put group where app2 was, remove app1 and app2
+        let tag1 = format!("app:{app1_id}");
+        let tag2 = format!("app:{app2_id}");
+        let group_tag = format!("group:{gid}");
+
+        // Find index of app2
+        if let Some(pos2) = self.order.iter().position(|t| t == &tag2) {
+            self.order[pos2] = group_tag.clone();
+            self.order.retain(|t| t != &tag1);
+        } else {
+            self.order.retain(|t| t != &tag1 && t != &tag2);
+            self.order.push(group_tag.clone());
+        }
+
+        // In create_group, group_tag was pushed at the end; make sure there are no duplicate group_tags
+        let mut seen = false;
+        self.order.retain(|t| {
+            if t == &group_tag {
+                if !seen {
+                    seen = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+
+        self.ensure_consistency();
+        save(self);
+        Some(gid)
+    }
 }
 
 /// Initial seed: loads existing apps from cache, picks a clean set of user-facing apps,

@@ -69,6 +69,64 @@ fn test_config_crud() {
 }
 
 #[test]
+fn test_reorder_and_group_apps() {
+    let mut cfg = grid_launcher::config::LauncherConfig {
+        version: 2,
+        apps: Vec::new(),
+        groups: Vec::new(),
+        order: Vec::new(),
+    };
+
+    let app_a = grid_launcher::config::AppRecord {
+        id: "app-a".to_string(),
+        name: "App A".to_string(),
+        target: "C:\\Windows\\notepad.exe".to_string(),
+        arguments: String::new(),
+        working_dir: String::new(),
+        icon_file: None,
+        full_bleed: false,
+        group_id: None,
+    };
+    let app_b = grid_launcher::config::AppRecord {
+        id: "app-b".to_string(),
+        name: "App B".to_string(),
+        target: "C:\\Windows\\explorer.exe".to_string(),
+        arguments: String::new(),
+        working_dir: String::new(),
+        icon_file: None,
+        full_bleed: false,
+        group_id: None,
+    };
+    let app_c = grid_launcher::config::AppRecord {
+        id: "app-c".to_string(),
+        name: "App C".to_string(),
+        target: "C:\\Windows\\regedit.exe".to_string(),
+        arguments: String::new(),
+        working_dir: String::new(),
+        icon_file: None,
+        full_bleed: false,
+        group_id: None,
+    };
+
+    cfg.add_app(app_a);
+    cfg.add_app(app_b);
+    cfg.add_app(app_c);
+    assert_eq!(cfg.order, vec!["app:app-a", "app:app-b", "app:app-c"]);
+
+    // Test reorder: move app-a (index 0) to index 2
+    assert!(cfg.reorder_items(0, 2));
+    assert_eq!(cfg.order, vec!["app:app-b", "app:app-c", "app:app-a"]);
+
+    // Test drag-to-group: drag app-c onto app-b to form a new group
+    let new_gid = cfg.group_two_apps("app-c", "app-b").expect("grouping failed");
+    assert_eq!(cfg.groups.len(), 1);
+    assert_eq!(cfg.groups[0].id, new_gid);
+    assert_eq!(cfg.apps.iter().find(|a| a.id == "app-b").unwrap().group_id.as_deref(), Some(new_gid.as_str()));
+    assert_eq!(cfg.apps.iter().find(|a| a.id == "app-c").unwrap().group_id.as_deref(), Some(new_gid.as_str()));
+    assert_eq!(cfg.order, vec![format!("group:{new_gid}"), "app:app-a".to_string()]);
+}
+
+#[test]
 fn test_add_from_path() {
     let notepad = std::path::Path::new("C:\\Windows\\notepad.exe");
     if notepad.exists() {

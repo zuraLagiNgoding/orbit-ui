@@ -19,18 +19,21 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmIsCompositionEnabled, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED, DwmIsCompositionEnabled,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GW_HWNDPREV, GetClassNameW, GetWindow,
+    EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GW_HWNDPREV, GetClassNameW, GetWindow,
     GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, IsZoomed, RegisterWindowMessageW, SC_MAXIMIZE,
-    SC_MINIMIZE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    SC_MINIMIZE, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, w};
@@ -87,6 +90,13 @@ pub fn attach(hwnd: HWND) {
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
+        // Anchor to desktop host as owner window so Windows "Show Desktop" (Win+D)
+        // recognizes the launcher as part of the desktop environment and does not minimize it.
+        if let Some(host) = desktop_host() {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, host.0 as isize);
+            log!("desktop: anchored owner to desktop host {:?}", host);
+        }
+
         DragAcceptFiles(hwnd, true);
 
         if !SetWindowSubclass(hwnd, Some(subclass_proc), 1, 0).as_bool() {
@@ -97,6 +107,22 @@ pub fn attach(hwnd: HWND) {
         reposition(hwnd, true);
     }
     verify_composition(hwnd);
+}
+
+/// Dynamically enables or disables Windows 11 Acrylic backdrop composition.
+/// Used during Group Modal display to provide genuine Acrylic backdrop blur,
+/// while leaving home screen completely transparent for Wallpaper Engine when closed.
+pub fn set_acrylic_backdrop(hwnd: HWND, enable: bool) {
+    unsafe {
+        // 1 = DWMSBT_NONE, 3 = DWMSBT_TRANSIENTWINDOW (Acrylic)
+        let backdrop_type: u32 = if enable { 3 } else { 1 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop_type as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 unsafe fn reposition(hwnd: HWND, zorder: bool) {
@@ -185,6 +211,12 @@ unsafe extern "system" fn subclass_proc(
         match msg {
             WM_WINDOWPOSCHANGING => {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+
+                // Prevent Windows Shell "Show Desktop" (Win+D) from hiding or minimizing the desktop surface
+                if wp.flags.contains(SWP_HIDEWINDOW) {
+                    wp.flags = (wp.flags & !SWP_HIDEWINDOW) | SWP_SHOWWINDOW;
+                }
+
                 if !wp.flags.contains(SWP_NOZORDER) {
                     match insert_after(hwnd) {
                         Some(after) => wp.hwndInsertAfter = after,
@@ -200,6 +232,12 @@ unsafe extern "system" fn subclass_proc(
                 if !wp.flags.contains(SWP_NOSIZE) {
                     wp.cx = r.right - r.left;
                     wp.cy = r.bottom - r.top;
+                }
+            }
+            WM_SHOWWINDOW => {
+                // If an external shell action attempts to hide this window (e.g. Win+D toggle), reject the hide
+                if wparam.0 == FALSE.0 as usize {
+                    return LRESULT(0);
                 }
             }
             WM_SYSCOMMAND => {

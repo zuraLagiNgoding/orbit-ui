@@ -1,9 +1,13 @@
 // iPadOS-inspired transparent home screen launcher.
 //
-// Background & Wallpaper Integration:
-// - Completely transparent window surface; paints NOTHING behind the grid.
+// Interaction & Wallpaper Integration:
+// - Completely transparent window surface; paints NOTHING behind the grid on home screen.
 // - Windows desktop wallpaper and Wallpaper Engine animated wallpapers stay 100% visible.
 // - Application icons use subtle translucent frosted glass plates (no solid white surfaces).
+// - Right-click context menus for App (Move to Group, Remove) and Group (Open, Rename, Delete).
+// - Drag-and-drop reordering & grouping with hold activation delay (380ms) and movement threshold.
+// - Genuine native Acrylic backdrop composition when Group Modal is open.
+// - Bundled Lucide SVG icons for pixel-perfect, crisp UI rendering.
 
 export struct GridItem {
     id: string,
@@ -30,19 +34,295 @@ export struct GroupModalApp {
     full_bleed: bool,
 }
 
+export struct GroupChoice {
+    id: string,
+    name: string,
+}
+
+// -------------------------------------------------------------
+// Component: ContextMenu
+// -------------------------------------------------------------
+component ContextMenuCard inherits Rectangle {
+    in property <bool> is-group: false;
+    in property <string> item-name: "";
+    in property <[GroupChoice]> available-groups: [];
+    in property <bool> show-groups-sub: false;
+
+    callback action-remove();
+    callback action-move-to-group(string);
+    callback action-toggle-groups();
+    callback action-open-group();
+    callback action-rename-group();
+    callback action-delete-group();
+
+    width: 210px;
+    border-radius: 14px;
+    background: #181b24f5;
+    border-width: 1px;
+    border-color: #ffffff38;
+    clip: true;
+
+    VerticalLayout {
+        padding-top: 6px;
+        padding-bottom: 6px;
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 2px;
+
+        // Header label (Item Name)
+        Rectangle {
+            height: 26px;
+            Text {
+                x: 10px;
+                width: parent.width - 20px;
+                text: root.item-name;
+                color: #ffffff99;
+                font-size: 11px;
+                font-weight: 600;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+
+        // App Item Actions
+        if !root.is-group : VerticalLayout {
+            spacing: 2px;
+
+            // Move to Group (if groups exist)
+            if root.available-groups.length > 0 : Rectangle {
+                height: 32px;
+                border-radius: 8px;
+                background: move-touch.has-hover ? #ffffff22 : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("../assets/icons/folder-input.svg");
+                        width: 15px;
+                        height: 15px;
+                        image-fit: contain;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Move to Group";
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                move-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action-toggle-groups(); }
+                }
+            }
+
+            // Submenu list of groups
+            if root.show-groups-sub : VerticalLayout {
+                spacing: 2px;
+                padding-left: 12px;
+                for g in root.available-groups : Rectangle {
+                    height: 28px;
+                    border-radius: 6px;
+                    background: g-touch.has-hover ? #ffffff2a : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        alignment: start;
+
+                        Image {
+                            source: @image-url("../assets/icons/folder.svg");
+                            width: 13px;
+                            height: 13px;
+                            image-fit: contain;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: g.name;
+                            color: #ffffffeb;
+                            font-size: 11px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    g-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.action-move-to-group(g.id); }
+                    }
+                }
+            }
+
+            // Remove from Home Screen
+            Rectangle {
+                height: 32px;
+                border-radius: 8px;
+                background: rem-touch.has-hover ? #e74c3c44 : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("../assets/icons/trash-2.svg");
+                        width: 15px;
+                        height: 15px;
+                        image-fit: contain;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Remove from Grid";
+                        color: rem-touch.has-hover ? #ff7675 : #ffffff;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                rem-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action-remove(); }
+                }
+            }
+        }
+
+        // Group Item Actions
+        if root.is-group : VerticalLayout {
+            spacing: 2px;
+
+            // Open Folder
+            Rectangle {
+                height: 32px;
+                border-radius: 8px;
+                background: open-touch.has-hover ? #ffffff22 : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("../assets/icons/folder.svg");
+                        width: 15px;
+                        height: 15px;
+                        image-fit: contain;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Open Folder";
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                open-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action-open-group(); }
+                }
+            }
+
+            // Rename Folder
+            Rectangle {
+                height: 32px;
+                border-radius: 8px;
+                background: ren-touch.has-hover ? #ffffff22 : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("../assets/icons/pencil.svg");
+                        width: 15px;
+                        height: 15px;
+                        image-fit: contain;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Rename Folder";
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                ren-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action-rename-group(); }
+                }
+            }
+
+            // Delete Folder (Ungroup)
+            Rectangle {
+                height: 32px;
+                border-radius: 8px;
+                background: del-touch.has-hover ? #e74c3c44 : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("../assets/icons/folder-minus.svg");
+                        width: 15px;
+                        height: 15px;
+                        image-fit: contain;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Ungroup Folder";
+                        color: del-touch.has-hover ? #ff7675 : #ffffff;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                del-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action-delete-group(); }
+                }
+            }
+        }
+    }
+}
+
 // -------------------------------------------------------------
 // Component: AppTile (single application tile in main grid)
 // -------------------------------------------------------------
 component AppTile inherits Rectangle {
     in property <GridItem> item;
     in property <length> icon-size: 88px;
-    in property <bool> edit-mode: false;
+    in property <bool> is-drag-source: false;
+    in property <bool> is-drag-hover: false;
+    in property <bool> is-group-target: false;
+
     callback activated();
-    callback remove();
+    callback request-context-menu(length, length);
 
     property <bool> launching: false;
-    property <float> scale: root.launching ? 0.90 : (touch.pressed ? 0.93 : (touch.has-hover ? 1.06 : 1.0));
+    property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : (root.launching ? 0.90 : (touch.pressed ? 0.93 : (touch.has-hover ? 1.06 : 1.0))));
     animate scale { duration: 180ms; easing: ease-out-quad; }
+
+    opacity: root.is-drag-source ? 0.35 : 1.0;
+    animate opacity { duration: 150ms; }
 
     // Rounded squircle icon container
     plate := Rectangle {
@@ -54,11 +334,9 @@ component AppTile inherits Rectangle {
         clip: true;
 
         // Subtle translucent frosted surface (NO solid white background)
-        background: root.item.full-bleed ? transparent : (touch.has-hover ? #ffffff35 : #ffffff1c);
-        border-width: root.item.full-bleed ? (touch.has-hover ? 1.5px : 0px) : 1px;
-        border-color: touch.has-hover ? #ffffff77 : #ffffff30;
-        opacity: root.launching ? 0.65 : 1.0;
-        animate opacity { duration: 180ms; easing: ease-out-quad; }
+        background: root.item.full-bleed ? transparent : (root.is-group-target ? #3498db55 : (touch.has-hover ? #ffffff35 : #ffffff1c));
+        border-width: root.is-group-target ? 2px : (root.item.full-bleed ? (touch.has-hover ? 1.5px : 0px) : 1px);
+        border-color: root.is-group-target ? #3498dbee : (touch.has-hover ? #ffffff77 : #ffffff30);
 
         Image {
             source: root.item.icon;
@@ -98,38 +376,15 @@ component AppTile inherits Rectangle {
 
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => {
-            if (!root.edit-mode) {
-                root.launching = true;
-                reset.running = true;
-                root.activated();
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.request-context-menu(touch.mouse-x, touch.mouse-y);
             }
         }
-    }
-
-    // Removal badge in edit mode
-    if root.edit-mode : Rectangle {
-        x: plate.x + plate.width - 14px;
-        y: plate.y - 6px;
-        width: 24px;
-        height: 24px;
-        border-radius: 12px;
-        background: #e03838ee;
-        border-width: 1.5px;
-        border-color: #ffffff;
-
-        Text {
-            text: "✕";
-            color: #ffffff;
-            font-size: 11px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.remove(); }
+        clicked => {
+            root.launching = true;
+            reset.running = true;
+            root.activated();
         }
     }
 
@@ -149,12 +404,18 @@ component AppTile inherits Rectangle {
 component GroupTile inherits Rectangle {
     in property <GridItem> item;
     in property <length> icon-size: 88px;
-    in property <bool> edit-mode: false;
-    callback activated();
-    callback remove();
+    in property <bool> is-drag-source: false;
+    in property <bool> is-drag-hover: false;
+    in property <bool> is-group-target: false;
 
-    property <float> scale: touch.pressed ? 0.94 : (touch.has-hover ? 1.05 : 1.0);
+    callback activated();
+    callback request-context-menu(length, length);
+
+    property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : (touch.pressed ? 0.94 : (touch.has-hover ? 1.05 : 1.0)));
     animate scale { duration: 180ms; easing: ease-out-quad; }
+
+    opacity: root.is-drag-source ? 0.35 : 1.0;
+    animate opacity { duration: 150ms; }
 
     plate := Rectangle {
         width: root.icon-size * root.scale;
@@ -165,9 +426,9 @@ component GroupTile inherits Rectangle {
         clip: true;
 
         // Rich translucent frosted folder surface
-        background: touch.has-hover ? #ffffff3c : #ffffff24;
-        border-width: 1.2px;
-        border-color: touch.has-hover ? #ffffff88 : #ffffff40;
+        background: root.is-group-target ? #3498db66 : (touch.has-hover ? #ffffff3c : #ffffff24);
+        border-width: root.is-group-target ? 2px : 1.2px;
+        border-color: root.is-group-target ? #3498dbee : (touch.has-hover ? #ffffff88 : #ffffff40);
 
         // 2x2 miniature icon preview
         mini-grid := Rectangle {
@@ -283,36 +544,13 @@ component GroupTile inherits Rectangle {
 
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => {
-            if (!root.edit-mode) {
-                root.activated();
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.request-context-menu(touch.mouse-x, touch.mouse-y);
             }
         }
-    }
-
-    // Removal / Ungroup badge in edit mode
-    if root.edit-mode : Rectangle {
-        x: plate.x + plate.width - 14px;
-        y: plate.y - 6px;
-        width: 24px;
-        height: 24px;
-        border-radius: 12px;
-        background: #e03838ee;
-        border-width: 1.5px;
-        border-color: #ffffff;
-
-        Text {
-            text: "✕";
-            color: #ffffff;
-            font-size: 11px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.remove(); }
+        clicked => {
+            root.activated();
         }
     }
 }
@@ -323,7 +561,6 @@ component GroupTile inherits Rectangle {
 component ModalAppTile inherits Rectangle {
     in property <GroupModalApp> app;
     in property <length> icon-size: 76px;
-    in property <bool> edit-mode: false;
     callback activated();
     callback remove();
 
@@ -370,32 +607,30 @@ component ModalAppTile inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            if (!root.edit-mode) {
-                root.launching = true;
-                reset.running = true;
-                root.activated();
-            }
+            root.launching = true;
+            reset.running = true;
+            root.activated();
         }
     }
 
-    // Ungroup badge inside modal
-    if root.edit-mode : Rectangle {
+    // Ungroup button on hover inside modal
+    if touch.has-hover : Rectangle {
         x: plate.x + plate.width - 12px;
         y: plate.y - 4px;
-        width: 22px;
-        height: 22px;
-        border-radius: 11px;
-        background: #f39c12ee;
-        border-width: 1.5px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: #e74c3cee;
+        border-width: 1px;
         border-color: #ffffff;
 
-        Text {
-            text: "−";
-            color: #ffffff;
-            font-size: 13px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        Image {
+            source: @image-url("../assets/icons/x.svg");
+            width: 10px;
+            height: 10px;
+            image-fit: contain;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
         }
 
         TouchArea {
@@ -424,7 +659,7 @@ export component LauncherWindow inherits Window {
     default-font-family: "Segoe UI";
 
     in property <[GridItem]> items: [];
-    in-out property <bool> edit-mode: false;
+    in property <[GroupChoice]> available-groups: [];
 
     // Group Modal state
     in property <bool> modal-open: false;
@@ -433,6 +668,29 @@ export component LauncherWindow inherits Window {
     in property <[GroupModalApp]> modal-apps: [];
     in-out property <bool> modal-renaming: false;
     in-out property <string> modal-edit-name: "";
+
+    // Context Menu State
+    property <bool> menu-open: false;
+    property <length> menu-x: 0px;
+    property <length> menu-y: 0px;
+    property <string> menu-item-id: "";
+    property <string> menu-item-name: "";
+    property <bool> menu-is-group: false;
+    property <bool> menu-show-groups: false;
+
+    // Drag-and-Drop State
+    property <bool> is-dragging: false;
+    property <int> drag-source-index: -1;
+    property <int> drag-target-index: -1;
+    property <bool> drag-onto-item: false;
+    property <length> drag-x: 0px;
+    property <length> drag-y: 0px;
+
+    // Drag Activation Timer & Threshold
+    property <bool> drag-hold-pending: false;
+    property <int> pending-index: -1;
+    property <length> press-start-x: 0px;
+    property <length> press-start-y: 0px;
 
     // Callbacks to Rust backend
     callback launch-app(string);
@@ -444,7 +702,11 @@ export component LauncherWindow inherits Window {
     callback remove-app-from-group(string);
     callback delete-active-group();
     callback rename-active-group(string);
-    callback toggle-edit-mode();
+    callback reorder-items(int, int);
+    callback drop-app-on-group(string, string);
+    callback drop-app-on-app(string, string);
+    callback modal-opened();
+    callback modal-closed();
 
     // iPadOS-proportioned layout metrics
     property <length> icon-size: 88px;
@@ -466,16 +728,31 @@ export component LauncherWindow inherits Window {
     key-handler := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (root.modal-open) {
-                    root.close-modal();
+                if (root.menu-open) {
+                    root.menu-open = false;
                     return accept;
                 }
-                if (root.edit-mode) {
-                    root.toggle-edit-mode();
+                if (root.modal-open) {
+                    root.close-modal();
+                    root.modal-closed();
                     return accept;
                 }
             }
             reject
+        }
+    }
+
+    // Drag Activation Timer (380ms hold delay)
+    drag-timer := Timer {
+        interval: 380ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.drag-hold-pending && root.pending-index >= 0 && root.pending-index < root.items.length) {
+                root.is-dragging = true;
+                root.drag-source-index = root.pending-index;
+                root.drag-hold-pending = false;
+            }
         }
     }
 
@@ -499,9 +776,23 @@ export component LauncherWindow inherits Window {
                 height: parent.height;
                 icon-size: root.icon-size;
                 item: item;
-                edit-mode: root.edit-mode;
-                activated => { root.launch-app(item.id); }
-                remove => { root.remove-item(item.id); }
+                is-drag-source: root.is-dragging && root.drag-source-index == i;
+                is-drag-hover: root.is-dragging && root.drag-target-index == i && !root.drag-onto-item;
+                is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
+                activated => {
+                    if (!root.is-dragging) {
+                        root.launch-app(item.id);
+                    }
+                }
+                request-context-menu(mx, my) => {
+                    root.menu-item-id = item.id;
+                    root.menu-item-name = item.name;
+                    root.menu-is-group = false;
+                    root.menu-show-groups = false;
+                    root.menu-x = parent.x + mx;
+                    root.menu-y = parent.y + my;
+                    root.menu-open = true;
+                }
             }
 
             if item.is-group : GroupTile {
@@ -509,44 +800,212 @@ export component LauncherWindow inherits Window {
                 height: parent.height;
                 icon-size: root.icon-size;
                 item: item;
-                edit-mode: root.edit-mode;
-                activated => { root.open-group(item.id); }
-                remove => { root.remove-item(item.id); }
+                is-drag-source: root.is-dragging && root.drag-source-index == i;
+                is-drag-hover: root.is-dragging && root.drag-target-index == i && !root.drag-onto-item;
+                is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
+                activated => {
+                    if (!root.is-dragging) {
+                        root.open-group(item.id);
+                        root.modal-opened();
+                    }
+                }
+                request-context-menu(mx, my) => {
+                    root.menu-item-id = item.id;
+                    root.menu-item-name = item.name;
+                    root.menu-is-group = true;
+                    root.menu-show-groups = false;
+                    root.menu-x = parent.x + mx;
+                    root.menu-y = parent.y + my;
+                    root.menu-open = true;
+                }
+            }
+
+            // Tile drag sensor for hold activation
+            drag-sensor := TouchArea {
+                width: parent.width;
+                height: parent.height;
+
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left) {
+                        if (event.kind == PointerEventKind.down) {
+                            root.drag-hold-pending = true;
+                            root.pending-index = i;
+                            root.press-start-x = parent.x + self.mouse-x;
+                            root.press-start-y = parent.y + self.mouse-y;
+                            root.drag-x = root.press-start-x;
+                            root.drag-y = root.press-start-y;
+                            drag-timer.running = true;
+                        } else if (event.kind == PointerEventKind.up) {
+                            drag-timer.running = false;
+                            root.drag-hold-pending = false;
+                            if (root.is-dragging) {
+                                // Execute drop operation
+                                if (root.drag-target-index >= 0 && root.drag-target-index < root.items.length && root.drag-target-index != root.drag-source-index) {
+                                    let src-item = root.items[root.drag-source-index];
+                                    let tgt-item = root.items[root.drag-target-index];
+                                    if (tgt-item.is-group && !src-item.is-group) {
+                                        // Move into existing group
+                                        root.drop-app-on-group(src-item.id, tgt-item.id);
+                                    } else if (!tgt-item.is-group && !src-item.is-group && root.drag-onto-item) {
+                                        // Merge two apps into a new group
+                                        root.drop-app-on-app(src-item.id, tgt-item.id);
+                                    } else {
+                                        // Reorder items
+                                        root.reorder-items(root.drag-source-index, root.drag-target-index);
+                                    }
+                                }
+                                root.is-dragging = false;
+                                root.drag-source-index = -1;
+                                root.drag-target-index = -1;
+                                root.drag-onto-item = false;
+                            } else {
+                                // Normal click release
+                                let itm = root.items[i];
+                                if (itm.is-group) {
+                                    root.open-group(itm.id);
+                                    root.modal-opened();
+                                } else {
+                                    root.launch-app(itm.id);
+                                }
+                            }
+                        }
+                    } else if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                        // Right click context menu
+                        drag-timer.running = false;
+                        root.drag-hold-pending = false;
+                        let itm = root.items[i];
+                        root.menu-item-id = itm.id;
+                        root.menu-item-name = itm.name;
+                        root.menu-is-group = itm.is-group;
+                        root.menu-show-groups = false;
+                        root.menu-x = parent.x + self.mouse-x;
+                        root.menu-y = parent.y + self.mouse-y;
+                        root.menu-open = true;
+                    }
+                }
+
+                moved => {
+                    let cur-x = parent.x + self.mouse-x;
+                    let cur-y = parent.y + self.mouse-y;
+
+                    // Movement threshold check (10px): cancel pending hold if user moves early
+                    if (root.drag-hold-pending) {
+                        let dx = Math.abs(cur-x - root.press-start-x);
+                        let dy = Math.abs(cur-y - root.press-start-y);
+                        if (dx > 10px || dy > 10px) {
+                            drag-timer.running = false;
+                            root.drag-hold-pending = false;
+                        }
+                    }
+
+                    if (root.is-dragging) {
+                        root.drag-x = cur-x;
+                        root.drag-y = cur-y;
+
+                        // Calculate which grid cell cursor is over
+                        let col = Math.floor((cur-x - root.grid-left + root.h-gap / 2) / (root.cell-width + root.h-gap));
+                        let row = Math.floor((cur-y - root.top-margin + root.v-gap / 2) / (root.cell-height + root.v-gap));
+                        let target-idx = row * root.columns + col;
+
+                        if (target-idx >= 0 && target-idx < root.items.length) {
+                            root.drag-target-index = target-idx;
+                            let target-cell-x = root.grid-left + col * (root.cell-width + root.h-gap);
+                            let target-cell-y = root.top-margin + row * (root.cell-height + root.v-gap);
+                            let cell-center-x = target-cell-x + root.cell-width / 2;
+                            let cell-center-y = target-cell-y + root.icon-size / 2;
+                            let dist-x = Math.abs(cur-x - cell-center-x);
+                            let dist-y = Math.abs(cur-y - cell-center-y);
+                            root.drag-onto-item = (dist-x < 36px && dist-y < 36px);
+                        } else {
+                            root.drag-target-index = -1;
+                            root.drag-onto-item = false;
+                        }
+                    }
+                }
             }
         }
     }
 
     // ---------------------------------------------------------
-    // Top Control Bar (iPadOS-inspired minimalist floating pills)
+    // Dragged Item Floating Proxy
+    // ---------------------------------------------------------
+    if root.is-dragging && root.drag-source-index >= 0 && root.drag-source-index < root.items.length : Rectangle {
+        x: root.drag-x - 48px;
+        y: root.drag-y - 48px;
+        width: 96px;
+        height: 96px;
+        border-radius: 22px;
+        background: #1c2230dd;
+        border-width: 2px;
+        border-color: #3498dbee;
+        clip: true;
+
+        Image {
+            source: root.items[root.drag-source-index].is-group ? root.items[root.drag-source-index].preview1 : root.items[root.drag-source-index].icon;
+            width: parent.width * 0.70;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+        }
+
+        // Miniature grip badge
+        Rectangle {
+            x: 6px;
+            y: 6px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: #00000088;
+            Image {
+                source: @image-url("../assets/icons/grip-vertical.svg");
+                width: 10px;
+                height: 10px;
+                image-fit: contain;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Top Control Bar (Clean, Minimalist — No Edit Button)
     // ---------------------------------------------------------
     control-bar := Rectangle {
         x: (root.width - self.width) / 2;
         y: 18px;
-        width: 320px;
-        height: 42px;
-        border-radius: 21px;
-        background: #14172055;
+        width: 230px;
+        height: 40px;
+        border-radius: 20px;
+        background: #14172066;
         border-width: 1px;
         border-color: #ffffff28;
 
         HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            spacing: 6px;
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
             alignment: center;
 
             // Add App Button
             add-btn := Rectangle {
-                border-radius: 16px;
+                height: 30px;
+                border-radius: 15px;
                 background: add-touch.has-hover ? #ffffff2e : transparent;
                 animate background { duration: 150ms; }
 
                 HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    spacing: 5px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
                     alignment: center;
-                    Text { text: "+"; color: #ffffff; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                    Image {
+                        source: @image-url("../assets/icons/plus.svg");
+                        width: 14px;
+                        height: 14px;
+                        image-fit: contain;
+                        vertical-alignment: center;
+                    }
                     Text { text: "Add App"; color: #ffffff; font-size: 12px; font-weight: 500; vertical-alignment: center; }
                 }
 
@@ -558,16 +1017,23 @@ export component LauncherWindow inherits Window {
 
             // New Group Button
             group-btn := Rectangle {
-                border-radius: 16px;
+                height: 30px;
+                border-radius: 15px;
                 background: group-touch.has-hover ? #ffffff2e : transparent;
                 animate background { duration: 150ms; }
 
                 HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    spacing: 5px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
                     alignment: center;
-                    Text { text: "⊞"; color: #ffffff; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                    Image {
+                        source: @image-url("../assets/icons/folder-plus.svg");
+                        width: 15px;
+                        height: 15px;
+                        image-fit: contain;
+                        vertical-alignment: center;
+                    }
                     Text { text: "New Group"; color: #ffffff; font-size: 12px; font-weight: 500; vertical-alignment: center; }
                 }
 
@@ -576,48 +1042,82 @@ export component LauncherWindow inherits Window {
                     clicked => { root.add-app-to-group-clicked(""); }
                 }
             }
+        }
+    }
 
-            // Edit / Done Button
-            edit-btn := Rectangle {
-                border-radius: 16px;
-                background: root.edit-mode ? #3498dbee : (edit-touch.has-hover ? #ffffff2e : transparent);
-                animate background { duration: 150ms; }
+    // ---------------------------------------------------------
+    // Context Menu Overlay & Card
+    // ---------------------------------------------------------
+    if root.menu-open : Rectangle {
+        width: root.width;
+        height: root.height;
+        background: transparent;
 
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    alignment: center;
-                    Text {
-                        text: root.edit-mode ? "Done" : "Edit";
-                        color: #ffffff;
-                        font-size: 12px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
+        // Dismiss context menu on backdrop click
+        menu-backdrop-touch := TouchArea {
+            clicked => { root.menu-open = false; }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.menu-open = false;
                 }
+            }
+        }
 
-                edit-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.toggle-edit-mode(); }
-                }
+        // Clamped Position Context Menu Card
+        ContextMenuCard {
+            x: Math.min(root.width - 225px, Math.max(12px, root.menu-x));
+            y: Math.min(root.height - 230px, Math.max(12px, root.menu-y));
+            is-group: root.menu-is-group;
+            item-name: root.menu-item-name;
+            available-groups: root.available-groups;
+            show-groups-sub: root.menu-show-groups;
+
+            action-remove => {
+                root.menu-open = false;
+                root.remove-item(root.menu-item-id);
+            }
+            action-toggle-groups => {
+                root.menu-show-groups = !root.menu-show-groups;
+            }
+            action-move-to-group(gid) => {
+                root.menu-open = false;
+                root.drop-app-on-group(root.menu-item-id, gid);
+            }
+            action-open-group => {
+                root.menu-open = false;
+                root.open-group(root.menu-item-id);
+                root.modal-opened();
+            }
+            action-rename-group => {
+                root.menu-open = false;
+                root.open-group(root.menu-item-id);
+                root.modal-opened();
+                root.modal-renaming = true;
+            }
+            action-delete-group => {
+                root.menu-open = false;
+                root.remove-item(root.menu-item-id);
             }
         }
     }
 
     // ---------------------------------------------------------
-    // Group Modal Overlay
+    // Group Modal Overlay (with genuine Acrylic composition)
     // ---------------------------------------------------------
     if root.modal-open : Rectangle {
         width: root.width;
         height: root.height;
-        background: #00000045;
+        background: #0000004d;
 
         // Dismiss when clicking outside modal container
         modal-backdrop-touch := TouchArea {
-            clicked => { root.close-modal(); }
+            clicked => {
+                root.close-modal();
+                root.modal-closed();
+            }
         }
 
-        // Modal Container (iPadOS folder style)
+        // Modal Container (iPadOS folder style with Acrylic blur)
         modal-box := Rectangle {
             width: Math.min(580px, root.width - 48px);
             height: Math.min(520px, root.height - 80px);
@@ -673,12 +1173,13 @@ export component LauncherWindow inherits Window {
                             height: 28px;
                             border-radius: 14px;
                             background: rename-touch.has-hover ? #ffffff2e : transparent;
-                            Text {
-                                text: root.modal-renaming ? "✓" : "✎";
-                                color: #ffffffb0;
-                                font-size: 13px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            Image {
+                                source: @image-url("../assets/icons/pencil.svg");
+                                width: 14px;
+                                height: 14px;
+                                image-fit: contain;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
                             }
                             rename-touch := TouchArea {
                                 mouse-cursor: pointer;
@@ -711,9 +1212,15 @@ export component LauncherWindow inherits Window {
                             HorizontalLayout {
                                 padding-left: 12px;
                                 padding-right: 12px;
-                                spacing: 4px;
+                                spacing: 6px;
                                 alignment: center;
-                                Text { text: "+"; color: #ffffff; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                                Image {
+                                    source: @image-url("../assets/icons/plus.svg");
+                                    width: 13px;
+                                    height: 13px;
+                                    image-fit: contain;
+                                    vertical-alignment: center;
+                                }
                                 Text { text: "Add App"; color: #ffffff; font-size: 11px; font-weight: 500; vertical-alignment: center; }
                             }
 
@@ -734,13 +1241,24 @@ export component LauncherWindow inherits Window {
                             HorizontalLayout {
                                 padding-left: 10px;
                                 padding-right: 10px;
+                                spacing: 5px;
                                 alignment: center;
+                                Image {
+                                    source: @image-url("../assets/icons/folder-minus.svg");
+                                    width: 13px;
+                                    height: 13px;
+                                    image-fit: contain;
+                                    vertical-alignment: center;
+                                }
                                 Text { text: "Ungroup"; color: #ffffff; font-size: 11px; font-weight: 500; vertical-alignment: center; }
                             }
 
                             del-group-touch := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.delete-active-group(); }
+                                clicked => {
+                                    root.delete-active-group();
+                                    root.modal-closed();
+                                }
                             }
                         }
 
@@ -753,18 +1271,21 @@ export component LauncherWindow inherits Window {
                             border-width: 1px;
                             border-color: #ffffff28;
 
-                            Text {
-                                text: "✕";
-                                color: #ffffff;
-                                font-size: 13px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            Image {
+                                source: @image-url("../assets/icons/x.svg");
+                                width: 14px;
+                                height: 14px;
+                                image-fit: contain;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
                             }
 
                             close-touch := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.close-modal(); }
+                                clicked => {
+                                    root.close-modal();
+                                    root.modal-closed();
+                                }
                             }
                         }
                     }
@@ -786,10 +1307,10 @@ export component LauncherWindow inherits Window {
                         width: modal-flickable.m-cell-w;
                         height: modal-flickable.m-cell-h;
                         app: mapp;
-                        edit-mode: root.edit-mode;
                         activated => {
                             root.launch-app(mapp.id);
                             root.close-modal();
+                            root.modal-closed();
                         }
                         remove => {
                             root.remove-app-from-group(mapp.id);
