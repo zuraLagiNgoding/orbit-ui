@@ -411,6 +411,7 @@ pub fn resolve_shortcut(path: &Path) -> ShortcutInfo {
     }
 }
 
+#[allow(dead_code)]
 pub fn pick_application_file(owner: windows::Win32::Foundation::HWND) -> Option<PathBuf> {
     let _com = ComGuard::init();
     unsafe {

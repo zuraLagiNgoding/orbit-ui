@@ -590,5 +590,39 @@ fn test_progressive_application_discovery_and_deduplication() {
     assert!(cfg.add_app(record.clone()));
     // Adding the exact same application again to the same workspace must be rejected
     assert!(!cfg.add_app(record));
+
+    // 4. Verify native Windows Shell `Installed Applications` directory and `IFileOpenDialog` integration
+    let shell_dir = grid_launcher::discovery::installed_applications_shell_dir()
+        .expect("installed_applications_shell_dir should succeed");
+    assert!(shell_dir.exists() && shell_dir.is_dir());
+
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+        let dialog: windows::Win32::UI::Shell::IFileOpenDialog =
+            windows::Win32::System::Com::CoCreateInstance(
+                &windows::Win32::UI::Shell::FileOpenDialog,
+                None,
+                windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+            )
+            .expect("IFileOpenDialog should instantiate");
+
+        let wide: Vec<u16> = shell_dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let folder_item: windows::Win32::UI::Shell::IShellItem =
+            windows::Win32::UI::Shell::SHCreateItemFromParsingName(
+                windows::core::PCWSTR(wide.as_ptr()),
+                None,
+            )
+            .expect("SHCreateItemFromParsingName on Installed Applications folder should succeed");
+
+        assert!(dialog.AddPlace(&folder_item, windows::Win32::UI::Shell::FDAP_TOP).is_ok());
+        assert!(dialog.SetFolder(&folder_item).is_ok());
+    }
 }
 

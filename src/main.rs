@@ -178,6 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     desktop::enable_dpi_awareness();
+    discovery::start_background_discovery_warmup();
     let area = desktop::target_rect();
     let (width, height) = ((area.right - area.left) as u32, (area.bottom - area.top) as u32);
     log!("window: target rect {area:?}");
