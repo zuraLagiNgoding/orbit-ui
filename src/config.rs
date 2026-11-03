@@ -214,6 +214,49 @@ impl LauncherConfig {
         }
     }
 
+    /// Extracts an application from its group and places it at a specific index
+    /// on the main home screen grid.
+    pub fn extract_app_from_group_to_index(&mut self, app_id: &str, target_home_index: usize) -> bool {
+        let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id) else { return false };
+        app.group_id = None;
+        let tag = format!("app:{app_id}");
+        self.order.retain(|t| t != &tag);
+        let dest = target_home_index.min(self.order.len());
+        self.order.insert(dest, tag);
+        self.ensure_consistency();
+        save(self);
+        true
+    }
+
+    /// Reorders applications within a group.
+    pub fn reorder_apps_in_group(&mut self, group_id: &str, from_idx: usize, to_idx: usize) -> bool {
+        let group_app_indices: Vec<usize> = self.apps.iter().enumerate()
+            .filter(|(_, a)| a.group_id.as_deref() == Some(group_id))
+            .map(|(i, _)| i)
+            .collect();
+
+        if from_idx >= group_app_indices.len() || to_idx >= group_app_indices.len() || from_idx == to_idx {
+            return false;
+        }
+
+        let real_from = group_app_indices[from_idx];
+        let app = self.apps.remove(real_from);
+
+        let new_group_indices: Vec<usize> = self.apps.iter().enumerate()
+            .filter(|(_, a)| a.group_id.as_deref() == Some(group_id))
+            .map(|(i, _)| i)
+            .collect();
+
+        let dest = if to_idx < new_group_indices.len() {
+            new_group_indices[to_idx]
+        } else {
+            self.apps.len()
+        };
+        self.apps.insert(dest, app);
+        save(self);
+        true
+    }
+
     /// Reorders items in `self.order` from `from_index` to `to_index`.
     pub fn reorder_items(&mut self, from_index: usize, to_index: usize) -> bool {
         if from_index >= self.order.len() || to_index >= self.order.len() || from_index == to_index {

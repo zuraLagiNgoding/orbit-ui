@@ -160,7 +160,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
-        let hwnd_clone = hwnd_cell.clone();
         ui.on_open_group(move |group_id| {
             let Some(ui) = weak.upgrade() else { return };
             let gid = group_id.to_string();
@@ -169,10 +168,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 refresh_group_modal(&ui, &cfg, group);
                 ui.set_modal_open(true);
                 ui.set_modal_renaming(false);
-                let hwnd = *hwnd_clone.lock().unwrap();
-                if !hwnd.0.is_null() {
-                    desktop::set_acrylic_backdrop(hwnd, true);
-                }
             }
         });
     }
@@ -180,15 +175,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 3. Close Group Modal
     {
         let weak = ui.as_weak();
-        let hwnd_clone = hwnd_cell.clone();
         ui.on_close_modal(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_modal_open(false);
                 ui.set_modal_renaming(false);
-                let hwnd = *hwnd_clone.lock().unwrap();
-                if !hwnd.0.is_null() {
-                    desktop::set_acrylic_backdrop(hwnd, false);
-                }
             }
         });
     }
@@ -312,17 +302,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
-        let hwnd_clone = hwnd_cell.clone();
         ui.on_delete_active_group(move || {
             let Some(ui) = weak.upgrade() else { return };
             let gid = ui.get_modal_group_id().to_string();
             let mut cfg = cfg_clone.lock().unwrap();
             cfg.delete_group(&gid);
             ui.set_modal_open(false);
-            let hwnd = *hwnd_clone.lock().unwrap();
-            if !hwnd.0.is_null() {
-                desktop::set_acrylic_backdrop(hwnd, false);
-            }
             refresh_grid_model(&ui, &cfg);
         });
     }
@@ -342,7 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 10. Drag-and-Drop: Reorder Items
+    // 10. Drag-and-Drop: Reorder Items on Main Grid
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
@@ -387,22 +372,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 13. Acrylic Backdrop Lifecycle Hooks
+    // 13. Drag-and-Drop: Extract App from Group to Home Screen Grid
     {
-        let hwnd_clone = hwnd_cell.clone();
-        ui.on_modal_opened(move || {
-            let hwnd = *hwnd_clone.lock().unwrap();
-            if !hwnd.0.is_null() {
-                desktop::set_acrylic_backdrop(hwnd, true);
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        ui.on_extract_app_from_group(move |app_id, target_slot| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            let aid = app_id.to_string();
+            let slot = target_slot.max(0) as usize;
+            log!("drag_extract: extracting app {aid} from group to home grid slot {slot}");
+            if cfg.extract_app_from_group_to_index(&aid, slot) {
+                refresh_grid_model(&ui, &cfg);
+                let gid = ui.get_modal_group_id().to_string();
+                if let Some(group) = cfg.groups.iter().find(|g| g.id == gid) {
+                    refresh_group_modal(&ui, &cfg, group);
+                }
             }
         });
     }
+
+    // 14. Drag-and-Drop: Reorder Apps within Group
     {
-        let hwnd_clone = hwnd_cell.clone();
-        ui.on_modal_closed(move || {
-            let hwnd = *hwnd_clone.lock().unwrap();
-            if !hwnd.0.is_null() {
-                desktop::set_acrylic_backdrop(hwnd, false);
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        ui.on_reorder_apps_in_group(move |group_id, from_idx, to_idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            let gid = group_id.to_string();
+            if cfg.reorder_apps_in_group(&gid, from_idx as usize, to_idx as usize) {
+                log!("reorder_group_apps: group {gid} from {from_idx} to {to_idx}");
+                refresh_grid_model(&ui, &cfg);
+                if let Some(group) = cfg.groups.iter().find(|g| g.id == gid) {
+                    refresh_group_modal(&ui, &cfg, group);
+                }
+            }
+        });
+    }
+
+    // 15. Toggle Edit Mode
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_edit_mode(move || {
+            if let Some(ui) = weak.upgrade() {
+                let cur = ui.get_edit_mode();
+                log!("edit_mode: toggled to {}", cur);
             }
         });
     }
@@ -477,12 +491,6 @@ fn refresh_grid_model(ui: &LauncherWindow, cfg: &LauncherConfig) {
     }
 
     ui.set_items(ModelRc::from(Rc::new(VecModel::from(grid_items))));
-
-    let choices: Vec<GroupChoice> = cfg.groups.iter().map(|g| GroupChoice {
-        id: g.id.clone().into(),
-        name: g.name.clone().into(),
-    }).collect();
-    ui.set_available_groups(ModelRc::from(Rc::new(VecModel::from(choices))));
 }
 
 fn refresh_group_modal(ui: &LauncherWindow, cfg: &LauncherConfig, group: &config::GroupRecord) {

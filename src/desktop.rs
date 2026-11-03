@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GW_HWNDPREV, GetClassNameW, GetWindow,
     GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, IsZoomed, RegisterWindowMessageW, SC_MAXIMIZE,
     SC_MINIMIZE, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    SWP_SHOWWINDOW, SW_SHOWNA, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
     WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST,
 };
@@ -112,6 +112,7 @@ pub fn attach(hwnd: HWND) {
 /// Dynamically enables or disables Windows 11 Acrylic backdrop composition.
 /// Used during Group Modal display to provide genuine Acrylic backdrop blur,
 /// while leaving home screen completely transparent for Wallpaper Engine when closed.
+#[allow(dead_code)]
 pub fn set_acrylic_backdrop(hwnd: HWND, enable: bool) {
     unsafe {
         // 1 = DWMSBT_NONE, 3 = DWMSBT_TRANSIENTWINDOW (Acrylic)
@@ -235,10 +236,12 @@ unsafe extern "system" fn subclass_proc(
                 }
             }
             WM_SHOWWINDOW => {
-                // If an external shell action attempts to hide this window (e.g. Win+D toggle), reject the hide
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
                 if wparam.0 == FALSE.0 as usize {
-                    return LRESULT(0);
+                    // Prevent Windows Shell "Show Desktop" (Win+D) from keeping window hidden
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
                 }
+                return res;
             }
             WM_SYSCOMMAND => {
                 let cmd = (wparam.0 & 0xFFF0) as u32;

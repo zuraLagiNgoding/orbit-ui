@@ -124,6 +124,19 @@ fn test_reorder_and_group_apps() {
     assert_eq!(cfg.apps.iter().find(|a| a.id == "app-b").unwrap().group_id.as_deref(), Some(new_gid.as_str()));
     assert_eq!(cfg.apps.iter().find(|a| a.id == "app-c").unwrap().group_id.as_deref(), Some(new_gid.as_str()));
     assert_eq!(cfg.order, vec![format!("group:{new_gid}"), "app:app-a".to_string()]);
+
+    // Test drag extraction from group to home screen at index 1
+    assert!(cfg.extract_app_from_group_to_index("app-c", 1));
+    assert!(cfg.apps.iter().find(|a| a.id == "app-c").unwrap().group_id.is_none());
+    assert_eq!(cfg.order, vec![format!("group:{new_gid}"), "app:app-c".to_string(), "app:app-a".to_string()]);
+
+    // Test reorder apps within group (add another app to group first)
+    assert!(cfg.move_app_to_group("app-a", Some(new_gid.clone())));
+    let group_apps_before: Vec<_> = cfg.apps.iter().filter(|a| a.group_id.as_deref() == Some(&new_gid)).map(|a| a.id.as_str()).collect();
+    assert_eq!(group_apps_before, vec!["app-a", "app-b"]);
+    assert!(cfg.reorder_apps_in_group(&new_gid, 0, 1));
+    let group_apps_after: Vec<_> = cfg.apps.iter().filter(|a| a.group_id.as_deref() == Some(&new_gid)).map(|a| a.id.as_str()).collect();
+    assert_eq!(group_apps_after, vec!["app-b", "app-a"]);
 }
 
 #[test]
