@@ -1,4 +1,5 @@
 //! Persistent application, group, and multi-workspace configuration.
+#![allow(dead_code)]
 //!
 //! Stores the user's curated multi-page home screen layout in
 //! `%LOCALAPPDATA%\GridLauncher\config.json`.
@@ -16,9 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use crate::log;
 use crate::widgets::{
-    StickyChecklistItem, StickyNoteItem, TodoTaskItem, WidgetRecord, WidgetType,
-    clamp_widget_size, find_initial_widget_position, generate_widget_entity_id, now_unix_secs,
-    registry_entry, resolve_widget_placement,
+    DEFAULT_GRID_COLUMNS, StickyChecklistItem, StickyNoteItem, TodoTaskItem, WidgetRecord,
+    WidgetType, clamp_widget_span, compute_grid_columns, find_initial_widget_grid_position,
+    generate_widget_entity_id, grid_cell_to_pixel_rect, now_unix_secs, pixel_pos_to_grid_cell,
+    pixel_size_to_grid_span, registry_entry, resolve_widget_grid_placement,
 };
 
 const CONFIG_VERSION: u32 = 4;
@@ -62,17 +64,46 @@ pub struct WorkspaceRecord {
 
 impl WorkspaceRecord {
     pub fn ensure_consistency(&mut self) {
+        self.ensure_consistency_for_grid(DEFAULT_GRID_COLUMNS, 1920);
+    }
+
+    pub fn ensure_consistency_for_grid(&mut self, columns: i32, screen_w: i32) {
         normalize_layout(&mut self.apps, &self.groups, &mut self.order);
         let ws_id = self.id.clone();
+        let cols = columns.clamp(4, 8);
         let mut seen_widget_ids = std::collections::HashSet::new();
         self.widgets.retain_mut(|w| {
             if w.id.trim().is_empty() {
                 w.id = generate_widget_entity_id("widget", w.widget_type.as_str());
             }
             w.workspace_id = ws_id.clone();
-            w.normalize();
+            w.normalize_for_grid(cols, screen_w);
             seen_widget_ids.insert(w.id.clone())
         });
+
+        // Ensure no two widgets overlap in grid coordinates
+        let mut placed: Vec<WidgetRecord> = Vec::with_capacity(self.widgets.len());
+        for mut w in self.widgets.drain(..) {
+            let (col, row) = resolve_widget_grid_placement(
+                &placed,
+                w.grid_col,
+                w.grid_row,
+                w.col_span,
+                w.row_span,
+                cols,
+                Some(&w.id),
+            );
+            w.grid_col = col;
+            w.grid_row = row;
+            let (px, py, pw, ph) =
+                grid_cell_to_pixel_rect(col, row, w.col_span, w.row_span, screen_w, cols);
+            w.x = px;
+            w.y = py;
+            w.width = pw;
+            w.height = ph;
+            placed.push(w);
+        }
+        self.widgets = placed;
     }
 }
 
@@ -724,28 +755,44 @@ impl LauncherConfig {
     }
 
     // -----------------------------------------------------------------
-    // Active Workspace Widget Operations (Independent Widget Layer)
+    // Active Workspace Widget Operations (Unified Home Screen Grid)
     // -----------------------------------------------------------------
 
     /// Adds a new widget of `widget_type` to the currently active workspace,
-    /// placing it at a non-overlapping snapped position within `[screen_w, screen_h]`.
+    /// placing it at the first available non-overlapping grid cell span alongside application icons.
     pub fn add_widget(
         &mut self,
         widget_type: WidgetType,
         screen_w: i32,
-        screen_h: i32,
+        _screen_h: i32,
     ) -> String {
         self.ensure_workspaces_initialized();
+        let cols = compute_grid_columns(screen_w);
         let entry = registry_entry(widget_type);
-        let (x, y) = find_initial_widget_position(
+        let (cs, rs) = clamp_widget_span(
+            widget_type,
+            entry.default_col_span,
+            entry.default_row_span,
+            cols,
+        );
+        let (col, row) = find_initial_widget_grid_position(
             &self.widgets,
-            entry.default_width,
-            entry.default_height,
-            screen_w,
-            screen_h,
+            self.order.len(),
+            cs,
+            rs,
+            cols,
         );
         let ws_id = self.active_workspace_id.clone();
-        let mut record = WidgetRecord::new(widget_type, &ws_id, x, y);
+        let mut record = WidgetRecord::new_at_grid(
+            widget_type,
+            &ws_id,
+            col,
+            row,
+            cs,
+            rs,
+            screen_w,
+            cols,
+        );
         while self.widgets.iter().any(|w| w.id == record.id) {
             record.id = generate_widget_entity_id("widget", entry.type_id);
         }
@@ -770,88 +817,133 @@ impl LauncherConfig {
         }
     }
 
-    /// Repositions a widget on the active workspace, snapping to the widget layout grid,
-    /// clamping to screen bounds, and preventing overlap with other widgets.
+    /// Repositions a widget on the active workspace by grid cell `(desired_col, desired_row)`,
+    /// clamping to valid grid bounds and preventing overlap with other widgets.
+    pub fn move_widget_grid(
+        &mut self,
+        widget_id: &str,
+        desired_col: i32,
+        desired_row: i32,
+        columns: i32,
+        screen_w: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let cols = columns.clamp(4, 8);
+        let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
+            return false;
+        };
+        let cs = self.widgets[idx].col_span.clamp(1, cols);
+        let rs = self.widgets[idx].row_span.max(1);
+        let (col, row) = resolve_widget_grid_placement(
+            &self.widgets,
+            desired_col,
+            desired_row,
+            cs,
+            rs,
+            cols,
+            Some(widget_id),
+        );
+        let (px, py, pw, ph) = grid_cell_to_pixel_rect(col, row, cs, rs, screen_w, cols);
+        self.widgets[idx].grid_col = col;
+        self.widgets[idx].grid_row = row;
+        self.widgets[idx].col_span = cs;
+        self.widgets[idx].row_span = rs;
+        self.widgets[idx].x = px;
+        self.widgets[idx].y = py;
+        self.widgets[idx].width = pw;
+        self.widgets[idx].height = ph;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    /// Repositions a widget on the active workspace from pixel coordinates, snapping to the unified home screen grid.
     pub fn move_widget(
         &mut self,
         widget_id: &str,
         desired_x: i32,
         desired_y: i32,
         screen_w: i32,
-        screen_h: i32,
+        _screen_h: i32,
+    ) -> bool {
+        let cols = compute_grid_columns(screen_w);
+        let (col, row) = pixel_pos_to_grid_cell(desired_x, desired_y, screen_w, cols);
+        self.move_widget_grid(widget_id, col, row, cols, screen_w)
+    }
+
+    /// Resizes a widget on the active workspace by grid cell spans `(desired_col_span, desired_row_span)`,
+    /// clamping to valid spans and resolving any overlap.
+    pub fn resize_widget_grid(
+        &mut self,
+        widget_id: &str,
+        desired_col_span: i32,
+        desired_row_span: i32,
+        columns: i32,
+        screen_w: i32,
     ) -> bool {
         self.ensure_workspaces_initialized();
+        let cols = columns.clamp(4, 8);
         let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
             return false;
         };
-        let w = self.widgets[idx].width;
-        let h = self.widgets[idx].height;
-        let (nx, ny) = resolve_widget_placement(
+        let wtype = self.widgets[idx].widget_type;
+        let cur_col = self.widgets[idx].grid_col;
+        let cur_row = self.widgets[idx].grid_row;
+        let (cs, rs) = clamp_widget_span(wtype, desired_col_span, desired_row_span, cols);
+        let (col, row) = resolve_widget_grid_placement(
             &self.widgets,
-            desired_x,
-            desired_y,
-            w,
-            h,
-            screen_w,
-            screen_h,
+            cur_col,
+            cur_row,
+            cs,
+            rs,
+            cols,
             Some(widget_id),
         );
-        self.widgets[idx].x = nx;
-        self.widgets[idx].y = ny;
+        let (px, py, pw, ph) = grid_cell_to_pixel_rect(col, row, cs, rs, screen_w, cols);
+        self.widgets[idx].grid_col = col;
+        self.widgets[idx].grid_row = row;
+        self.widgets[idx].col_span = cs;
+        self.widgets[idx].row_span = rs;
+        self.widgets[idx].x = px;
+        self.widgets[idx].y = py;
+        self.widgets[idx].width = pw;
+        self.widgets[idx].height = ph;
         self.sync_fields_to_active_workspace();
         save(self);
         true
     }
 
-    /// Resizes a widget on the active workspace, clamping to its registry min/max dimensions,
-    /// snapping to the layout grid, and resolving any overlap.
+    /// Resizes a widget on the active workspace from pixel dimensions, snapping to the unified home screen grid.
     pub fn resize_widget(
         &mut self,
         widget_id: &str,
         desired_width: i32,
         desired_height: i32,
         screen_w: i32,
-        screen_h: i32,
+        _screen_h: i32,
     ) -> bool {
         self.ensure_workspaces_initialized();
         let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
             return false;
         };
         let wtype = self.widgets[idx].widget_type;
-        let cur_x = self.widgets[idx].x;
-        let cur_y = self.widgets[idx].y;
-        let (nw, nh) = clamp_widget_size(wtype, desired_width, desired_height);
-        let (nx, ny) = resolve_widget_placement(
-            &self.widgets,
-            cur_x,
-            cur_y,
-            nw,
-            nh,
-            screen_w,
-            screen_h,
-            Some(widget_id),
-        );
-        self.widgets[idx].width = nw;
-        self.widgets[idx].height = nh;
-        self.widgets[idx].x = nx;
-        self.widgets[idx].y = ny;
-        self.sync_fields_to_active_workspace();
-        save(self);
-        true
+        let cols = compute_grid_columns(screen_w);
+        let (cs, rs) = pixel_size_to_grid_span(wtype, desired_width, desired_height, cols);
+        self.resize_widget_grid(widget_id, cs, rs, cols, screen_w)
     }
 
-    /// Moves a widget from the active workspace to `target_workspace_index`,
-    /// preserving all widget configuration and persistent data.
-    pub fn move_widget_to_workspace(
+    /// Moves a widget from the active workspace to `target_workspace_index` at grid cell `(desired_col, desired_row)`.
+    pub fn move_widget_to_workspace_grid(
         &mut self,
         widget_id: &str,
         target_workspace_index: usize,
-        desired_x: i32,
-        desired_y: i32,
+        desired_col: i32,
+        desired_row: i32,
+        columns: i32,
         screen_w: i32,
-        screen_h: i32,
     ) -> bool {
         self.ensure_consistency();
+        let cols = columns.clamp(4, 8);
         let src_ws_idx = self.active_workspace_index();
         if target_workspace_index >= self.workspaces.len() || src_ws_idx == target_workspace_index {
             return false;
@@ -865,27 +957,69 @@ impl LauncherConfig {
         };
         let mut moved = self.workspaces[src_ws_idx].widgets.remove(pos);
         let dest_ws = &mut self.workspaces[target_workspace_index];
-        let (nx, ny) = resolve_widget_placement(
+        let (cs, rs) = clamp_widget_span(moved.widget_type, moved.col_span, moved.row_span, cols);
+        let (col, row) = resolve_widget_grid_placement(
             &dest_ws.widgets,
-            desired_x,
-            desired_y,
-            moved.width,
-            moved.height,
-            screen_w,
-            screen_h,
+            desired_col,
+            desired_row,
+            cs,
+            rs,
+            cols,
             Some(&moved.id),
         );
+        let (px, py, pw, ph) = grid_cell_to_pixel_rect(col, row, cs, rs, screen_w, cols);
         moved.workspace_id = dest_ws.id.clone();
-        moved.x = nx;
-        moved.y = ny;
+        moved.grid_col = col;
+        moved.grid_row = row;
+        moved.col_span = cs;
+        moved.row_span = rs;
+        moved.x = px;
+        moved.y = py;
+        moved.width = pw;
+        moved.height = ph;
         dest_ws.widgets.retain(|w| w.id != moved.id);
         dest_ws.widgets.push(moved);
-        dest_ws.ensure_consistency();
+        dest_ws.ensure_consistency_for_grid(cols, screen_w);
 
         self.active_workspace_id = self.workspaces[target_workspace_index].id.clone();
         self.load_fields_from_active_workspace();
         save(self);
         true
+    }
+
+    /// Moves a widget from the active workspace to `target_workspace_index`,
+    /// preserving all widget configuration and persistent data.
+    pub fn move_widget_to_workspace(
+        &mut self,
+        widget_id: &str,
+        target_workspace_index: usize,
+        desired_x: i32,
+        desired_y: i32,
+        screen_w: i32,
+        _screen_h: i32,
+    ) -> bool {
+        let cols = compute_grid_columns(screen_w);
+        let (col, row) = pixel_pos_to_grid_cell(desired_x, desired_y, screen_w, cols);
+        self.move_widget_to_workspace_grid(
+            widget_id,
+            target_workspace_index,
+            col,
+            row,
+            cols,
+            screen_w,
+        )
+    }
+
+    /// Recalculates widget grid placement across all workspaces when the home screen column count
+    /// or window width changes (e.g. window resize or DPI change), ensuring all widgets stay
+    /// within `[0 .. columns)` without overlapping.
+    pub fn recalculate_grid_for_columns(&mut self, columns: i32, screen_w: i32) {
+        let cols = columns.clamp(4, 8);
+        self.sync_fields_to_active_workspace();
+        for ws in &mut self.workspaces {
+            ws.ensure_consistency_for_grid(cols, screen_w);
+        }
+        self.load_fields_from_active_workspace();
     }
 
     // --- Image Widget Mutations ---

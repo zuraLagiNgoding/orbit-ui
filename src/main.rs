@@ -27,8 +27,11 @@ use windows::core::w;
 
 use config::{AppRecord, LauncherConfig, WorkspaceRecord};
 use widgets::{
-    WidgetRecord, WidgetType, format_clock_and_date, load_widget_image_data, pick_image_files,
-    registry_entry, widget_image_cache_key,
+    GRID_CELL_HEIGHT, GRID_CELL_WIDTH, GRID_H_GAP, GRID_ICON_SIZE, GRID_TOP_MARGIN, GRID_V_GAP,
+    WidgetRecord, WidgetType, compute_app_grid_positions, compute_grid_columns, compute_grid_left,
+    format_clock_and_date, grid_cell_to_pixel_rect, load_widget_image_data, pick_image_files,
+    pixel_pos_to_grid_cell, pixel_size_to_grid_span, registry_entry, resolve_widget_grid_placement,
+    widget_cells_overlap_any, widget_image_cache_key,
 };
 
 slint::include_modules!();
@@ -43,7 +46,7 @@ slint::include_modules!();
 struct UiModelCache {
     icons: HashMap<String, Image>,
     widget_images: HashMap<String, Image>,
-    workspace_models: HashMap<String, (u64, ModelRc<GridItem>)>,
+    workspace_models: HashMap<String, (u64, ModelRc<GridItem>, i32)>,
     last_workspace_create: Option<Instant>,
     slideshow_last_step: HashMap<String, Instant>,
     dirty_autosave: bool,
@@ -51,10 +54,11 @@ struct UiModelCache {
     last_clock_signature: String,
 }
 
-fn workspace_layout_fingerprint(ws: &WorkspaceRecord) -> u64 {
+fn workspace_layout_fingerprint(ws: &WorkspaceRecord, columns: i32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     ws.id.hash(&mut hasher);
+    columns.hash(&mut hasher);
     ws.order.hash(&mut hasher);
     for g in &ws.groups {
         g.id.hash(&mut hasher);
@@ -66,6 +70,14 @@ fn workspace_layout_fingerprint(ws: &WorkspaceRecord) -> u64 {
         a.icon_file.hash(&mut hasher);
         a.full_bleed.hash(&mut hasher);
         a.group_id.hash(&mut hasher);
+    }
+    for w in &ws.widgets {
+        w.id.hash(&mut hasher);
+        w.visible.hash(&mut hasher);
+        w.grid_col.hash(&mut hasher);
+        w.grid_row.hash(&mut hasher);
+        w.col_span.hash(&mut hasher);
+        w.row_span.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -115,19 +127,37 @@ impl UiModelCache {
         }
     }
 
-    fn build_workspace_widgets_model(&mut self, ws: &WorkspaceRecord) -> ModelRc<WidgetItemUi> {
+    fn build_workspace_widgets_model(
+        &mut self,
+        ws: &WorkspaceRecord,
+        columns: i32,
+        screen_w: i32,
+    ) -> ModelRc<WidgetItemUi> {
         let mut items = Vec::with_capacity(ws.widgets.len());
         for w in &ws.widgets {
             if !w.visible {
                 continue;
             }
-            items.push(self.build_widget_item_ui(w));
+            items.push(self.build_widget_item_ui(w, columns, screen_w));
         }
         ModelRc::from(Rc::new(VecModel::from(items)))
     }
 
-    fn build_widget_item_ui(&mut self, w: &WidgetRecord) -> WidgetItemUi {
+    fn build_widget_item_ui(
+        &mut self,
+        w: &WidgetRecord,
+        columns: i32,
+        screen_w: i32,
+    ) -> WidgetItemUi {
         let entry = registry_entry(w.widget_type);
+        let (px_x, px_y, px_w, px_h) = grid_cell_to_pixel_rect(
+            w.grid_col,
+            w.grid_row,
+            w.col_span.max(1),
+            w.row_span.max(1),
+            screen_w,
+            columns,
+        );
 
         // 1. Clock & Date fields
         let formatted_clock = if w.widget_type == WidgetType::Clock {
@@ -218,10 +248,18 @@ impl UiModelCache {
         WidgetItemUi {
             id: w.id.clone().into(),
             widget_type: w.widget_type.as_str().into(),
-            x: w.x as f32,
-            y: w.y as f32,
-            w: w.width as f32,
-            h: w.height as f32,
+            grid_col: w.grid_col,
+            grid_row: w.grid_row,
+            col_span: w.col_span.max(1),
+            row_span: w.row_span.max(1),
+            min_col_span: entry.min_col_span,
+            min_row_span: entry.min_row_span,
+            max_col_span: entry.max_col_span,
+            max_row_span: entry.max_row_span,
+            x: px_x as f32,
+            y: px_y as f32,
+            w: px_w as f32,
+            h: px_h as f32,
             min_w: entry.min_width as f32,
             min_h: entry.min_height as f32,
             max_w: entry.max_width as f32,
@@ -273,11 +311,16 @@ impl UiModelCache {
         }
     }
 
-    fn get_or_build_workspace_model(&mut self, ws: &WorkspaceRecord) -> ModelRc<GridItem> {
-        let fp = workspace_layout_fingerprint(ws);
-        if let Some((cached_fp, existing)) = self.workspace_models.get(&ws.id) {
+    fn get_or_build_workspace_model(
+        &mut self,
+        ws: &WorkspaceRecord,
+        columns: i32,
+    ) -> (ModelRc<GridItem>, i32) {
+        let cols = columns.clamp(4, 8);
+        let fp = workspace_layout_fingerprint(ws, cols);
+        if let Some((cached_fp, existing, total_rows)) = self.workspace_models.get(&ws.id) {
             if *cached_fp == fp {
-                return existing.clone();
+                return (existing.clone(), *total_rows);
             }
         }
         let mut grid_items = Vec::new();
@@ -300,6 +343,8 @@ impl UiModelCache {
                         has_p3: false,
                         has_p4: false,
                         count: 0,
+                        grid_col: 0,
+                        grid_row: 0,
                     });
                 }
             } else if let Some(gid) = tag.strip_prefix("group:") {
@@ -341,13 +386,31 @@ impl UiModelCache {
                         has_p3: group_apps.len() > 2,
                         has_p4: group_apps.len() > 3,
                         count: group_apps.len() as i32,
+                        grid_col: 0,
+                        grid_row: 0,
                     });
                 }
             }
         }
+
+        // Compute non-overlapping unified grid cell coordinates around all visible widgets
+        let app_positions = compute_app_grid_positions(grid_items.len(), &ws.widgets, cols);
+        let mut max_row = 1i32;
+        for (item, (col, row)) in grid_items.iter_mut().zip(app_positions.iter()) {
+            item.grid_col = *col;
+            item.grid_row = *row;
+            max_row = max_row.max(*row + 1);
+        }
+        for w in &ws.widgets {
+            if w.visible {
+                max_row = max_row.max(w.grid_row + w.row_span.max(1));
+            }
+        }
+
         let model = ModelRc::from(Rc::new(VecModel::from(grid_items)));
-        self.workspace_models.insert(ws.id.clone(), (fp, model.clone()));
-        model
+        self.workspace_models
+            .insert(ws.id.clone(), (fp, model.clone(), max_row));
+        (model, max_row)
     }
 }
 
@@ -932,7 +995,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let wid = cfg.add_widget(wtype, screen_w, screen_h);
             log!("widget: added {:?} ('{wid}') to workspace '{}'", wtype, cfg.active_workspace_id);
             let mut cache = cache_clone.borrow_mut();
-            refresh_widgets_model(&ui, &cfg, &mut cache);
+            refresh_grid_model(&ui, &cfg, &mut cache);
         });
     }
 
@@ -949,60 +1012,274 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log!("widget: removed '{wid}' from workspace '{}'", cfg.active_workspace_id);
                 let mut cache = cache_clone.borrow_mut();
                 cache.slideshow_last_step.remove(&wid);
-                refresh_widgets_model(&ui, &cfg, &mut cache);
+                refresh_grid_model(&ui, &cfg, &mut cache);
             }
         });
     }
 
-    // Move Widget
+    // Move Widget (Unified Grid Cell Coordinates)
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
         let cache_clone = ui_cache.clone();
-        ui.on_move_widget(move |widget_id, x, y, screen_w, screen_h| {
+        ui.on_move_widget(move |widget_id, grid_col, grid_row, columns, screen_w| {
             let Some(ui) = weak.upgrade() else { return };
             let wid = widget_id.to_string();
             let mut cfg = cfg_clone.lock().unwrap();
-            if cfg.move_widget(&wid, x, y, screen_w, screen_h) {
+            if cfg.move_widget_grid(&wid, grid_col, grid_row, columns, screen_w) {
                 let mut cache = cache_clone.borrow_mut();
-                refresh_widgets_model(&ui, &cfg, &mut cache);
+                refresh_grid_model(&ui, &cfg, &mut cache);
             }
         });
     }
 
-    // Resize Widget
+    // Resize Widget (Unified Grid Cell Spans)
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
         let cache_clone = ui_cache.clone();
-        ui.on_resize_widget(move |widget_id, w, h, screen_w, screen_h| {
+        ui.on_resize_widget(move |widget_id, col_span, row_span, columns, screen_w| {
             let Some(ui) = weak.upgrade() else { return };
             let wid = widget_id.to_string();
             let mut cfg = cfg_clone.lock().unwrap();
-            if cfg.resize_widget(&wid, w, h, screen_w, screen_h) {
+            if cfg.resize_widget_grid(&wid, col_span, row_span, columns, screen_w) {
                 let mut cache = cache_clone.borrow_mut();
-                refresh_widgets_model(&ui, &cfg, &mut cache);
+                refresh_grid_model(&ui, &cfg, &mut cache);
             }
         });
     }
 
-    // Move Widget Across Workspaces
+    // Move Widget Across Workspaces (Unified Grid Cell Coordinates)
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
         let cache_clone = ui_cache.clone();
-        ui.on_move_widget_to_workspace(move |widget_id, target_ws_idx, x, y, screen_w, screen_h| {
+        ui.on_move_widget_to_workspace(move |widget_id, target_ws_idx, grid_col, grid_row, columns, screen_w| {
             let Some(ui) = weak.upgrade() else { return };
             if target_ws_idx < 0 {
                 return;
             }
             let wid = widget_id.to_string();
             let mut cfg = cfg_clone.lock().unwrap();
-            if cfg.move_widget_to_workspace(&wid, target_ws_idx as usize, x, y, screen_w, screen_h) {
+            if cfg.move_widget_to_workspace_grid(&wid, target_ws_idx as usize, grid_col, grid_row, columns, screen_w) {
                 log!("widget: moved '{wid}' to workspace index {target_ws_idx}");
                 let mut cache = cache_clone.borrow_mut();
                 refresh_grid_model(&ui, &cfg, &mut cache);
             }
+        });
+    }
+
+    // Resolve Live Widget Placement Preview (Snapped Non-Overlapping Grid Cells)
+    {
+        let cfg_clone = config_arc.clone();
+        ui.on_resolve_widget_preview(
+            move |widget_id, ws_delta, preview_x, preview_y, preview_w, preview_h, columns, screen_w| {
+                let cfg = cfg_clone.lock().unwrap();
+                let cols = columns.clamp(4, 8);
+                let active_idx = cfg.active_workspace_index() as i32;
+                let target_idx = (active_idx + ws_delta).clamp(0, (cfg.workspaces.len() as i32 - 1).max(0)) as usize;
+
+                let wtype = cfg
+                    .workspaces
+                    .iter()
+                    .flat_map(|ws| ws.widgets.iter())
+                    .find(|w| w.id == widget_id.as_str())
+                    .map(|w| w.widget_type)
+                    .unwrap_or(WidgetType::Clock);
+
+                let (col_span, row_span) = pixel_size_to_grid_span(wtype, preview_w, preview_h, cols);
+                let (desired_col, desired_row) = pixel_pos_to_grid_cell(preview_x, preview_y, screen_w, cols);
+
+                let exclude = if ws_delta == 0 {
+                    Some(widget_id.as_str())
+                } else {
+                    None
+                };
+                if let Some(target_ws) = cfg.workspaces.get(target_idx) {
+                    let (res_col, res_row) = resolve_widget_grid_placement(
+                        &target_ws.widgets,
+                        desired_col,
+                        desired_row,
+                        col_span,
+                        row_span,
+                        cols,
+                        exclude,
+                    );
+                    WidgetPlacementPreview {
+                        grid_col: res_col,
+                        grid_row: res_row,
+                        col_span,
+                        row_span,
+                    }
+                } else {
+                    WidgetPlacementPreview {
+                        grid_col: desired_col.clamp(0, (cols - col_span).max(0)),
+                        grid_row: desired_row.max(0),
+                        col_span,
+                        row_span,
+                    }
+                }
+            },
+        );
+    }
+
+    // Resolve Live Application Drag Preview on Unified Grid (Prevents Widget Overlap)
+    {
+        let cfg_clone = config_arc.clone();
+        ui.on_resolve_app_drag_preview(move |cur_x, cur_y, src_idx, ws_delta, columns, screen_w| {
+            let cfg = cfg_clone.lock().unwrap();
+            let cols = columns.clamp(4, 8);
+            let grid_left = compute_grid_left(screen_w, cols);
+            let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
+            let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+
+            let raw_col = ((cur_x - grid_left + pitch_x / 2).div_euclid(pitch_x)).clamp(0, cols - 1);
+            let raw_row = ((cur_y - GRID_TOP_MARGIN + pitch_y / 2).div_euclid(pitch_y)).max(0);
+
+            let active_idx = cfg.active_workspace_index();
+            let target_idx_i32 = active_idx as i32 + ws_delta;
+            if target_idx_i32 < 0 || target_idx_i32 >= cfg.workspaces.len() as i32 {
+                return AppDragPreview {
+                    valid: false,
+                    drag_onto_item: false,
+                    drag_target_index: -1,
+                    drop_slot: -1,
+                    drop_indicator_visible: false,
+                    drop_indicator_x: 0.0,
+                    drop_indicator_y: 0.0,
+                    drop_indicator_h: 60.0,
+                };
+            }
+            let target_ws = &cfg.workspaces[target_idx_i32 as usize];
+
+            // 1. Prevent dragging/dropping an application onto an occupied multi-cell widget area
+            if widget_cells_overlap_any(&target_ws.widgets, raw_col, raw_row, 1, 1, None) {
+                return AppDragPreview {
+                    valid: false,
+                    drag_onto_item: false,
+                    drag_target_index: -1,
+                    drop_slot: -1,
+                    drop_indicator_visible: false,
+                    drop_indicator_x: 0.0,
+                    drop_indicator_y: 0.0,
+                    drop_indicator_h: 60.0,
+                };
+            }
+
+            let target_len = target_ws.order.len();
+            let line_h = 60;
+
+            if target_len == 0 {
+                // Destination workspace has no app items yet: place indicator at the first unoccupied cell
+                let first_pos = compute_app_grid_positions(1, &target_ws.widgets, cols);
+                let (col, row) = first_pos.first().copied().unwrap_or((0, 0));
+                let cell_x = grid_left + col * pitch_x;
+                let cell_y = GRID_TOP_MARGIN + row * pitch_y;
+                let ind_x = if col == 0 {
+                    cell_x - 6
+                } else {
+                    cell_x - (GRID_H_GAP / 2) - 2
+                };
+                let ind_y = cell_y + (GRID_ICON_SIZE - line_h) / 2 - 4;
+                return AppDragPreview {
+                    valid: true,
+                    drag_onto_item: false,
+                    drag_target_index: -1,
+                    drop_slot: 0,
+                    drop_indicator_visible: true,
+                    drop_indicator_x: ind_x as f32,
+                    drop_indicator_y: ind_y as f32,
+                    drop_indicator_h: line_h as f32,
+                };
+            }
+
+            let app_positions = compute_app_grid_positions(target_len, &target_ws.widgets, cols);
+
+            // Find the app item at (raw_col, raw_row), or the nearest app item in reading order
+            let mut cell_idx = target_len - 1;
+            for (idx, &(c, r)) in app_positions.iter().enumerate() {
+                if (r, c) >= (raw_row, raw_col) {
+                    cell_idx = idx;
+                    break;
+                }
+            }
+
+            let (col, row) = app_positions[cell_idx];
+            let cell_x = grid_left + col * pitch_x;
+            let cell_y = GRID_TOP_MARGIN + row * pitch_y;
+            let cell_center_x = cell_x + GRID_CELL_WIDTH / 2;
+            let cell_center_y = cell_y + GRID_ICON_SIZE / 2;
+            let dist_x = (cur_x - cell_center_x).abs();
+            let dist_y = (cur_y - cell_center_y).abs();
+
+            // Check grouping candidate (only when dragging on active workspace)
+            let src_is_group = if ws_delta == 0 && src_idx >= 0 && (src_idx as usize) < target_ws.order.len() {
+                target_ws.order[src_idx as usize].starts_with("group:")
+            } else {
+                false
+            };
+
+            if ws_delta == 0
+                && src_idx >= 0
+                && cell_idx != src_idx as usize
+                && (col, row) == (raw_col, raw_row)
+                && dist_x < 34
+                && dist_y < 34
+                && !src_is_group
+            {
+                return AppDragPreview {
+                    valid: true,
+                    drag_onto_item: true,
+                    drag_target_index: cell_idx as i32,
+                    drop_slot: cell_idx as i32,
+                    drop_indicator_visible: false,
+                    drop_indicator_x: 0.0,
+                    drop_indicator_y: 0.0,
+                    drop_indicator_h: line_h as f32,
+                };
+            }
+
+            let (drop_slot, ind_x) = if cur_x < cell_center_x {
+                let x = if col == 0 {
+                    cell_x - 6
+                } else {
+                    cell_x - (GRID_H_GAP / 2) - 2
+                };
+                (cell_idx as i32, x)
+            } else {
+                let x = if col == cols - 1 {
+                    cell_x + GRID_CELL_WIDTH + 2
+                } else {
+                    cell_x + GRID_CELL_WIDTH + (GRID_H_GAP / 2) - 2
+                };
+                ((cell_idx + 1) as i32, x)
+            };
+            let ind_y = cell_y + (GRID_ICON_SIZE - line_h) / 2 - 4;
+
+            AppDragPreview {
+                valid: true,
+                drag_onto_item: false,
+                drag_target_index: cell_idx as i32,
+                drop_slot,
+                drop_indicator_visible: true,
+                drop_indicator_x: ind_x as f32,
+                drop_indicator_y: ind_y as f32,
+                drop_indicator_h: line_h as f32,
+            }
+        });
+    }
+
+    // Recalculate grid placement when available columns change due to window/DPI changes
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_notify_grid_columns_changed(move |columns, screen_w| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            cfg.recalculate_grid_for_columns(columns, screen_w);
+            let mut cache = cache_clone.borrow_mut();
+            refresh_grid_model(&ui, &cfg, &mut cache);
         });
     }
 
@@ -1486,9 +1763,22 @@ fn load_icon_image_from_disk(icon_name: &str) -> Image {
     Image::default()
 }
 
+fn current_screen_and_columns(ui: &LauncherWindow) -> (i32, i32) {
+    let win_w = ui.window().size().width as i32;
+    let screen_w = if win_w >= 400 {
+        win_w
+    } else {
+        let area = desktop::target_rect();
+        (area.right - area.left).max(1280)
+    };
+    let columns = compute_grid_columns(screen_w);
+    (screen_w, columns)
+}
+
 fn refresh_grid_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut UiModelCache) {
     let active_idx = cfg.active_workspace_index();
     let ws_count = cfg.workspaces.len().max(1);
+    let (_screen_w, columns) = current_screen_and_columns(ui);
 
     // 1. Update Workspace Bar metadata
     let ws_items: Vec<WorkspaceItem> = cfg
@@ -1511,15 +1801,16 @@ fn refresh_grid_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut UiM
         ui.set_active_workspace_name(active_ws.name.clone().into());
 
         // 2. Bind Active Workspace Model (reusing cached ModelRc<GridItem> when unchanged)
-        let active_model = cache.get_or_build_workspace_model(active_ws);
+        let (active_model, total_rows) = cache.get_or_build_workspace_model(active_ws, columns);
         ui.set_items(active_model);
+        ui.set_total_grid_rows(total_rows);
     }
 
     // 3. Bind Adjacent Neighbor Models for smooth transition entry
     //    (Note: Slint only instantiates the neighbor component tree when workspace-offset-x != 0)
     if active_idx > 0 {
         if let Some(prev_ws) = cfg.workspaces.get(active_idx - 1) {
-            let prev_model = cache.get_or_build_workspace_model(prev_ws);
+            let (prev_model, _) = cache.get_or_build_workspace_model(prev_ws, columns);
             ui.set_prev_workspace_items(prev_model);
         }
     } else {
@@ -1528,21 +1819,22 @@ fn refresh_grid_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut UiM
 
     if active_idx + 1 < cfg.workspaces.len() {
         if let Some(next_ws) = cfg.workspaces.get(active_idx + 1) {
-            let next_model = cache.get_or_build_workspace_model(next_ws);
+            let (next_model, _) = cache.get_or_build_workspace_model(next_ws, columns);
             ui.set_next_workspace_items(next_model);
         }
     } else {
         ui.set_next_workspace_items(ModelRc::default());
     }
 
-    // 4. Bind Independent Widget Layer Models (Active + Adjacent Virtualized)
+    // 4. Bind Unified Grid Widget Models (Active + Adjacent Virtualized)
     refresh_widgets_model(ui, cfg, cache);
 }
 
 fn refresh_widgets_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut UiModelCache) {
     let active_idx = cfg.active_workspace_index();
+    let (screen_w, columns) = current_screen_and_columns(ui);
     if let Some(active_ws) = cfg.workspaces.get(active_idx) {
-        let active_widgets = cache.build_workspace_widgets_model(active_ws);
+        let active_widgets = cache.build_workspace_widgets_model(active_ws, columns, screen_w);
         ui.set_active_widgets(active_widgets);
     } else {
         ui.set_active_widgets(ModelRc::default());
@@ -1550,7 +1842,7 @@ fn refresh_widgets_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut 
 
     if active_idx > 0 {
         if let Some(prev_ws) = cfg.workspaces.get(active_idx - 1) {
-            let prev_widgets = cache.build_workspace_widgets_model(prev_ws);
+            let prev_widgets = cache.build_workspace_widgets_model(prev_ws, columns, screen_w);
             ui.set_prev_workspace_widgets(prev_widgets);
         }
     } else {
@@ -1559,7 +1851,7 @@ fn refresh_widgets_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut 
 
     if active_idx + 1 < cfg.workspaces.len() {
         if let Some(next_ws) = cfg.workspaces.get(active_idx + 1) {
-            let next_widgets = cache.build_workspace_widgets_model(next_ws);
+            let next_widgets = cache.build_workspace_widgets_model(next_ws, columns, screen_w);
             ui.set_next_workspace_widgets(next_widgets);
         }
     } else {

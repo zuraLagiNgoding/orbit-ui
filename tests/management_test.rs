@@ -629,13 +629,18 @@ fn test_progressive_application_discovery_and_deduplication() {
 #[test]
 fn test_widget_system_foundation_and_persistence() {
     use grid_launcher::config::LauncherConfig;
-    use grid_launcher::widgets::{WIDGET_GRID_SNAP, WIDGET_REGISTRY, WidgetType};
+    use grid_launcher::widgets::{
+        WIDGET_REGISTRY, WidgetType, cells_overlap, compute_app_grid_positions,
+        compute_grid_columns, grid_span_to_pixel_size,
+    };
 
     // Verify widget registry catalog contains all 4 required MVP widgets
     assert_eq!(WIDGET_REGISTRY.len(), 4);
 
     let mut cfg = LauncherConfig::default();
     cfg.post_deserialize();
+
+    let cols = compute_grid_columns(1920);
 
     // 1. Add all four widget types
     let clock_id = cfg.add_widget(WidgetType::Clock, 1920, 1080);
@@ -648,62 +653,91 @@ fn test_widget_system_foundation_and_persistence() {
     assert_ne!(sticky_id, second_sticky_id);
     assert_eq!(cfg.widgets.len(), 5);
 
-    // Verify all initial positions are snapped to the 24px grid and do not overlap
+    // Verify all initial positions occupy valid grid cells and never overlap each other or app icons
+    let app_positions = compute_app_grid_positions(cfg.order.len(), &cfg.widgets, cols);
     let widgets = &cfg.widgets;
     for i in 0..widgets.len() {
-        assert_eq!(widgets[i].x % WIDGET_GRID_SNAP, 0);
-        assert_eq!(widgets[i].y % WIDGET_GRID_SNAP, 0);
+        let a = &widgets[i];
+        assert!(a.grid_col >= 0 && a.grid_col + a.col_span <= cols);
+        assert!(a.grid_row >= 0);
+        assert_eq!(
+            (a.width, a.height),
+            grid_span_to_pixel_size(a.col_span, a.row_span)
+        );
+        for &(app_col, app_row) in &app_positions {
+            assert!(
+                !cells_overlap(a.grid_col, a.grid_row, a.col_span, a.row_span, app_col, app_row, 1, 1),
+                "Widget {} must not overlap app cell ({}, {})",
+                a.id,
+                app_col,
+                app_row
+            );
+        }
         for j in (i + 1)..widgets.len() {
-            let a = &widgets[i];
             let b = &widgets[j];
-            let overlaps = a.x < b.x + b.width
-                && a.x + a.width > b.x
-                && a.y < b.y + b.height
-                && a.y + a.height > b.y;
-            assert!(!overlaps, "Widgets {} and {} must not overlap", a.id, b.id);
+            assert!(
+                !cells_overlap(
+                    a.grid_col,
+                    a.grid_row,
+                    a.col_span,
+                    a.row_span,
+                    b.grid_col,
+                    b.grid_row,
+                    b.col_span,
+                    b.row_span
+                ),
+                "Widgets {} and {} must not overlap on the unified grid",
+                a.id,
+                b.id
+            );
         }
     }
 
-    // 3. Move widget with grid snapping & overlap prevention
-    assert!(cfg.move_widget(&clock_id, 130, 155, 1920, 1080));
+    // 3. Move widget with unified grid cell snapping & overlap prevention
+    assert!(cfg.move_widget_grid(&clock_id, 1, 1, cols, 1920));
     let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
-    assert_eq!(clock_w.x % WIDGET_GRID_SNAP, 0);
-    assert_eq!(clock_w.y % WIDGET_GRID_SNAP, 0);
+    let target_col = clock_w.grid_col;
+    let target_row = clock_w.grid_row;
 
-    // Attempt to move sticky widget onto the exact same coordinates as clock_w -> solver must prevent overlap
-    let target_x = clock_w.x;
-    let target_y = clock_w.y;
-    assert!(cfg.move_widget(&sticky_id, target_x, target_y, 1920, 1080));
+    // Attempt to move sticky widget onto the exact same grid cell as clock_w -> solver must prevent overlap
+    assert!(cfg.move_widget_grid(&sticky_id, target_col, target_row, cols, 1920));
     let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
     let sticky_w = cfg.widgets.iter().find(|w| w.id == sticky_id).unwrap();
-    let overlaps = clock_w.x < sticky_w.x + sticky_w.width
-        && clock_w.x + clock_w.width > sticky_w.x
-        && clock_w.y < sticky_w.y + sticky_w.height
-        && clock_w.y + clock_w.height > sticky_w.y;
-    assert!(!overlaps, "Moving a widget onto another widget must resolve without overlap");
+    assert!(
+        !cells_overlap(
+            clock_w.grid_col,
+            clock_w.grid_row,
+            clock_w.col_span,
+            clock_w.row_span,
+            sticky_w.grid_col,
+            sticky_w.grid_row,
+            sticky_w.col_span,
+            sticky_w.row_span
+        ),
+        "Moving a widget onto another widget must resolve without grid cell overlap"
+    );
 
-    // 4. Resize widget within min/max constraints
-    // Clock min is 216x144, max is 480x288
-    assert!(cfg.resize_widget(&clock_id, 50, 50, 1920, 1080));
+    // 4. Resize widget across multi-cell spans (1x1 min up to 4x3 max for Clock)
+    assert!(cfg.resize_widget_grid(&clock_id, 1, 1, cols, 1920));
     let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
-    assert_eq!(clock_w.width, 216);
-    assert_eq!(clock_w.height, 144);
+    assert_eq!((clock_w.col_span, clock_w.row_span), (1, 1));
+    assert_eq!((clock_w.width, clock_w.height), grid_span_to_pixel_size(1, 1));
 
-    assert!(cfg.resize_widget(&clock_id, 999, 999, 1920, 1080));
+    assert!(cfg.resize_widget_grid(&clock_id, 99, 99, cols, 1920));
     let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
-    assert_eq!(clock_w.width, 528);
-    assert_eq!(clock_w.height, 336);
+    assert_eq!((clock_w.col_span, clock_w.row_span), (4, 3));
+    assert_eq!((clock_w.width, clock_w.height), grid_span_to_pixel_size(4, 3));
 
     // 5. Remove widget
     assert!(cfg.remove_widget(&second_sticky_id));
     assert_eq!(cfg.widgets.len(), 4);
 
-    // 6. Persistence across serialize / deserialize
+    // 6. Persistence across serialize / deserialize (including grid_col, grid_row, col_span, row_span)
     let json = serde_json::to_string_pretty(&cfg).expect("should serialize");
     let mut restored: LauncherConfig = serde_json::from_str(&json).expect("should deserialize");
     restored.post_deserialize();
     assert_eq!(restored.widgets.len(), 4);
-    assert!(restored.widgets.iter().any(|w| w.id == clock_id));
+    assert!(restored.widgets.iter().any(|w| w.id == clock_id && w.col_span == 4 && w.row_span == 3));
     assert!(restored.widgets.iter().any(|w| w.id == sticky_id));
     assert!(restored.widgets.iter().any(|w| w.id == todo_id));
     assert!(restored.widgets.iter().any(|w| w.id == image_id));
@@ -1126,5 +1160,168 @@ fn test_widget_workspace_isolation_and_cross_workspace_move() {
     assert!(cfg.workspaces[1].widgets.iter().any(|w| w.id == clock_id));
     assert!(cfg.workspaces[1].widgets.iter().any(|w| w.id == sticky_id));
 }
+
+#[test]
+fn test_unified_grid_multi_cell_reflow_and_legacy_migration() {
+    use grid_launcher::config::{AppRecord, LauncherConfig};
+    use grid_launcher::widgets::{
+        WidgetType, cells_overlap, compute_app_grid_positions, compute_grid_columns,
+    };
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+
+    // Add 6 applications to active workspace
+    for i in 0..6 {
+        cfg.add_app(AppRecord {
+            id: format!("app-grid-{i}"),
+            name: format!("Grid App {i}"),
+            target: format!("C:\\Dummy\\grid_{i}.exe"),
+            arguments: String::new(),
+            working_dir: String::new(),
+            icon_file: None,
+            full_bleed: false,
+            group_id: None,
+        });
+    }
+
+    let cols = 6;
+    let img_id = cfg.add_widget(WidgetType::Image, 1440, 900);
+
+    // Move image widget to (col=1, row=0) and test multi-cell spans: 1x1, 2x1, 1x2, 2x2, 3x2, 4x2
+    assert!(cfg.move_widget_grid(&img_id, 1, 0, cols, 1440));
+    for &(cs, rs) in &[(1, 1), (2, 1), (1, 2), (2, 2), (3, 2), (4, 2)] {
+        assert!(cfg.resize_widget_grid(&img_id, cs, rs, cols, 1440));
+        let w = cfg.widgets.iter().find(|w| w.id == img_id).unwrap();
+        assert_eq!((w.col_span, w.row_span), (cs, rs));
+
+        // Verify all top-level app icons reflow around the widget's occupied cells with zero overlap
+        let app_positions = compute_app_grid_positions(cfg.order.len(), &cfg.widgets, cols);
+        assert_eq!(app_positions.len(), cfg.order.len());
+        for &(ac, ar) in &app_positions {
+            assert!(ac >= 0 && ac < cols);
+            assert!(
+                !cells_overlap(w.grid_col, w.grid_row, w.col_span, w.row_span, ac, ar, 1, 1),
+                "App at ({ac}, {ar}) must never overlap {cs}x{rs} widget at ({}, {})",
+                w.grid_col,
+                w.grid_row
+            );
+        }
+    }
+
+    // Verify recalculating grid when available columns shrink from 6 to 4 clamps widget into bounds [0..4)
+    assert!(cfg.move_widget_grid(&img_id, 3, 0, 6, 1440));
+    assert!(cfg.resize_widget_grid(&img_id, 3, 2, 6, 1440));
+    cfg.recalculate_grid_for_columns(4, 960);
+    let w = cfg.widgets.iter().find(|w| w.id == img_id).unwrap();
+    assert!(
+        w.grid_col >= 0 && w.grid_col + w.col_span <= 4,
+        "Widget must fit within 4 columns after resize: col={}, span={}",
+        w.grid_col,
+        w.col_span
+    );
+
+    // Verify backward-compatible migration of legacy pixel-based widget JSON (missing grid_col/col_span)
+    let legacy_json = r#"{
+        "version": 2,
+        "active_workspace_id": "ws-home",
+        "workspaces": [
+            {
+                "id": "ws-home",
+                "name": "Home",
+                "apps": [],
+                "groups": [],
+                "order": [],
+                "widgets": [
+                    {
+                        "id": "widget-legacy-1",
+                        "widget_type": "image",
+                        "workspace_id": "ws-home",
+                        "x": 276,
+                        "y": 80,
+                        "width": 308,
+                        "height": 284,
+                        "visible": true
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut migrated: LauncherConfig =
+        serde_json::from_str(legacy_json).expect("legacy widget JSON should deserialize");
+    migrated.post_deserialize();
+    assert_eq!(migrated.widgets.len(), 1);
+    let mw = &migrated.widgets[0];
+    assert!(mw.col_span >= 1 && mw.row_span >= 1);
+    assert!(mw.grid_col >= 0 && mw.grid_col + mw.col_span <= compute_grid_columns(1280));
+}
+
+#[test]
+fn test_image_widget_transparent_png_alpha_preservation() {
+    use grid_launcher::apps::IconData;
+    use grid_launcher::widgets::load_widget_image_data;
+
+    let temp_dir = std::env::temp_dir().join("grid_launcher_transparent_png_test");
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let png_path = temp_dir.join("transparent_logo.png");
+
+    // Build a 16x16 RGBA image with:
+    // - pixel (0, 0): fully transparent (alpha = 0)
+    // - pixel (1, 0): semi-transparent (alpha = 128)
+    // - remaining pixels: opaque (alpha = 255)
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    // Pixel (0, 0): R=0, G=0, B=0, A=0 (fully transparent)
+    rgba[0] = 0;
+    rgba[1] = 0;
+    rgba[2] = 0;
+    rgba[3] = 0;
+    // Pixel (1, 0): R=56, G=189, B=248, A=128 (semi-transparent)
+    rgba[4] = 56;
+    rgba[5] = 189;
+    rgba[6] = 248;
+    rgba[7] = 128;
+    // Pixel (2, 0): R=255, G=255, B=255, A=255 (opaque)
+    for px in 2..(16 * 16) {
+        let base = px * 4;
+        rgba[base] = 240;
+        rgba[base + 1] = 245;
+        rgba[base + 2] = 250;
+        rgba[base + 3] = 255;
+    }
+
+    let icon_data = IconData {
+        width: 16,
+        height: 16,
+        rgba,
+    };
+    assert!(grid_launcher::cache::write_png(&png_path, &icon_data).is_ok());
+
+    // 1. Decode directly from source PNG
+    let first_load = load_widget_image_data(&png_path).expect("should decode transparent PNG");
+    assert_eq!(first_load.width, 16);
+    assert_eq!(first_load.height, 16);
+    assert_eq!(
+        first_load.rgba[3], 0,
+        "Fully transparent pixel alpha (0) must be preserved"
+    );
+    assert_eq!(
+        first_load.rgba[7], 128,
+        "Semi-transparent pixel alpha (128) must be preserved"
+    );
+    assert_eq!(
+        first_load.rgba[11], 255,
+        "Opaque pixel alpha (255) must be preserved"
+    );
+
+    // 2. Decode a second time (hitting the widget image cache) and verify alpha is still preserved
+    let cached_load =
+        load_widget_image_data(&png_path).expect("should decode cached transparent PNG");
+    assert_eq!(cached_load.rgba[3], 0);
+    assert_eq!(cached_load.rgba[7], 128);
+    assert_eq!(cached_load.rgba[11], 255);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 
 

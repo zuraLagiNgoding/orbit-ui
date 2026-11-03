@@ -9,6 +9,8 @@ export struct GridItem {
     icon: image,
     full_bleed: bool,
     is_group: bool,
+    grid_col: int,
+    grid_row: int,
     // Group preview icons (up to 4 thumbnails for 2x2 grid inside folder)
     preview1: image,
     preview2: image,
@@ -55,9 +57,35 @@ export struct WidgetTodoTaskUi {
     priority: string,
 }
 
+export struct WidgetPlacementPreview {
+    grid_col: int,
+    grid_row: int,
+    col_span: int,
+    row_span: int,
+}
+
+export struct AppDragPreview {
+    valid: bool,
+    drag_onto_item: bool,
+    drag_target_index: int,
+    drop_slot: int,
+    drop_indicator_visible: bool,
+    drop_indicator_x: length,
+    drop_indicator_y: length,
+    drop_indicator_h: length,
+}
+
 export struct WidgetItemUi {
     id: string,
     widget_type: string, // "clock", "sticky_notes", "todo_list", "image"
+    grid_col: int,
+    grid_row: int,
+    col_span: int,
+    row_span: int,
+    min_col_span: int,
+    min_row_span: int,
+    max_col_span: int,
+    max_row_span: int,
     x: length,
     y: length,
     w: length,
@@ -389,8 +417,8 @@ component WorkspaceAdjacentGrid inherits Rectangle {
     in property <bool> edit-mode: false;
 
     for adj-item[k] in root.ws-items: Rectangle {
-        x: root.grid-left + Math.mod(k, root.columns) * (root.cell-width + root.h-gap);
-        y: root.top-margin + Math.floor(k / root.columns) * (root.cell-height + root.v-gap);
+        x: root.grid-left + adj-item.grid_col * (root.cell-width + root.h-gap);
+        y: root.top-margin + adj-item.grid_row * (root.cell-height + root.v-gap);
         width: root.cell-width;
         height: root.cell-height;
 
@@ -478,15 +506,15 @@ component ClockWidgetCard inherits Rectangle {
     clip: true;
 
     VerticalLayout {
-        padding-top: 8px;
-        padding-bottom: 10px;
-        padding-left: 16px;
-        padding-right: 16px;
-        spacing: 4px;
+        padding-top: root.height > 140px ? 8px : 2px;
+        padding-bottom: root.height > 140px ? 10px : 4px;
+        padding-left: root.width > 180px ? 14px : 8px;
+        padding-right: root.width > 180px ? 14px : 8px;
+        spacing: root.height > 140px ? 4px : 1px;
         alignment: space-between;
 
-        // Top Row: Weekday label
-        if root.widget.clock_show_weekday && root.widget.clock_weekday != "" : Text {
+        // Top Row: Weekday label (or combined with Date on compact 1-row height)
+        if root.height > 140px && root.widget.clock_show_weekday && root.widget.clock_weekday != "" : Text {
             text: root.widget.clock_weekday;
             color: #38bdf8;
             font-size: 12px;
@@ -496,13 +524,13 @@ component ClockWidgetCard inherits Rectangle {
 
         // Center Row: Large Readable Local Time + AM/PM
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 5px;
             alignment: start;
 
             Text {
                 text: root.widget.clock_time;
                 color: #ffffff;
-                font-size: root.height > 190px ? 44px : 34px;
+                font-size: root.height > 190px ? 42px : (root.width < 180px ? 20px : 26px);
                 font-weight: 700;
                 vertical-alignment: center;
             }
@@ -510,38 +538,40 @@ component ClockWidgetCard inherits Rectangle {
             if !root.widget.clock_use_24h && root.widget.clock_period != "" : Text {
                 text: root.widget.clock_period;
                 color: #ffffffb8;
-                font-size: 14px;
+                font-size: root.height > 140px ? 13px : 11px;
                 font-weight: 600;
                 vertical-alignment: bottom;
             }
         }
 
-        // Date Line
+        // Date Line (includes weekday when compact 1-row height)
         Text {
-            text: root.widget.clock_date;
+            text: (root.height <= 140px && root.widget.clock_show_weekday && root.widget.clock_weekday != "")
+                ? (root.widget.clock_weekday + " · " + root.widget.clock_date)
+                : root.widget.clock_date;
             color: #e2e8f0;
-            font-size: 13px;
+            font-size: root.height > 140px ? 12px : 11px;
             font-weight: 500;
             overflow: elide;
         }
 
         // Compact Format Controls Row
         HorizontalLayout {
-            spacing: 5px;
+            spacing: 4px;
             alignment: start;
 
             // 12h / 24h pill
             Rectangle {
-                height: 20px;
-                width: 36px;
-                border-radius: 10px;
+                height: 18px;
+                width: 32px;
+                border-radius: 9px;
                 background: root.widget.clock_use_24h ? #38bdf838 : (fmt24-touch.has-hover ? #ffffff22 : #ffffff12);
                 border-width: 1px;
                 border-color: root.widget.clock_use_24h ? #38bdf888 : #ffffff1e;
                 Text {
                     text: root.widget.clock_use_24h ? "24h" : "12h";
                     color: #ffffff;
-                    font-size: 10px;
+                    font-size: 9px;
                     font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -554,16 +584,16 @@ component ClockWidgetCard inherits Rectangle {
 
             // Seconds pill
             Rectangle {
-                height: 20px;
-                width: 38px;
-                border-radius: 10px;
+                height: 18px;
+                width: 34px;
+                border-radius: 9px;
                 background: root.widget.clock_show_seconds ? #38bdf838 : (sec-touch.has-hover ? #ffffff22 : #ffffff12);
                 border-width: 1px;
                 border-color: root.widget.clock_show_seconds ? #38bdf888 : #ffffff1e;
                 Text {
                     text: ":sec";
                     color: #ffffff;
-                    font-size: 10px;
+                    font-size: 9px;
                     font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -575,17 +605,17 @@ component ClockWidgetCard inherits Rectangle {
             }
 
             // Weekday toggle pill
-            Rectangle {
-                height: 20px;
-                width: 38px;
-                border-radius: 10px;
+            if root.width > 160px : Rectangle {
+                height: 18px;
+                width: 34px;
+                border-radius: 9px;
                 background: root.widget.clock_show_weekday ? #38bdf838 : (day-touch.has-hover ? #ffffff22 : #ffffff12);
                 border-width: 1px;
                 border-color: root.widget.clock_show_weekday ? #38bdf888 : #ffffff1e;
                 Text {
                     text: "Day";
                     color: #ffffff;
-                    font-size: 10px;
+                    font-size: 9px;
                     font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -597,17 +627,17 @@ component ClockWidgetCard inherits Rectangle {
             }
 
             // Date format cycle pill
-            Rectangle {
-                height: 20px;
-                width: 48px;
-                border-radius: 10px;
+            if root.width > 190px : Rectangle {
+                height: 18px;
+                width: 42px;
+                border-radius: 9px;
                 background: dfmt-touch.has-hover ? #ffffff26 : #ffffff12;
                 border-width: 1px;
                 border-color: #ffffff1e;
                 Text {
                     text: root.widget.clock_date_format == "iso" ? "ISO" : (root.widget.clock_date_format == "short" ? "Short" : "Long");
                     color: #ffffff;
-                    font-size: 10px;
+                    font-size: 9px;
                     font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -622,10 +652,11 @@ component ClockWidgetCard inherits Rectangle {
 }
 
 // -------------------------------------------------------------
-// Component: ImageWidgetCard (Modular Image & Slideshow Widget)
+// Component: ImageWidgetCard (Image-Only Presentation + Edit Mode Controls)
 // -------------------------------------------------------------
 component ImageWidgetCard inherits Rectangle {
     in property <WidgetItemUi> widget;
+    in property <bool> edit-mode: false;
     callback pick-image(string, bool); // (widget_id, append)
     callback remove-current-image(string);
     callback step-image(string, int);
@@ -633,55 +664,51 @@ component ImageWidgetCard inherits Rectangle {
     callback toggle-slideshow(string);
     callback cycle-slideshow-interval(string);
 
-    clip: true;
+    background: transparent;
+    clip: root.widget.image_display_mode == "cover";
 
-    // Image Content or Fallback State
-    Rectangle {
-        x: 8px;
-        y: 2px;
-        width: parent.width - 16px;
-        height: parent.height - 38px;
-        border-radius: 14px;
-        clip: true;
-        background: #0f131c88;
+    // 1. Selected Image (Direct, frameless, alpha-preserving presentation)
+    if root.widget.image_has_data : Image {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        source: root.widget.image_data;
+        image-fit: root.widget.image_display_mode == "contain"
+            ? ImageFit.contain
+            : (root.widget.image_display_mode == "stretch" ? ImageFit.fill : ImageFit.cover);
+        image-rendering: smooth;
+    }
 
-        if root.widget.image_has_data : Image {
-            width: 100%;
-            height: 100%;
-            source: root.widget.image_data;
-            image-fit: root.widget.image_display_mode == "contain"
-                ? ImageFit.contain
-                : (root.widget.image_display_mode == "stretch" ? ImageFit.fill : ImageFit.cover);
-            image-rendering: smooth;
-        }
+    // 2. Empty State (Shown only when no image is selected or file is missing)
+    if !root.widget.image_has_data : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        border-radius: 16px;
+        background: #14182299;
+        border-width: 1px;
+        border-color: #ffffff24;
 
-        if !root.widget.image_has_data : VerticalLayout {
+        VerticalLayout {
             alignment: center;
             spacing: 6px;
-            padding: 12px;
+            padding: 10px;
 
             Text {
-                text: root.widget.image_missing_file ? "Image File Unavailable" : "No Image Selected";
+                text: root.widget.image_missing_file ? "Image Unavailable" : "Image Widget";
                 color: #ffffffd8;
-                font-size: 13px;
+                font-size: 12px;
                 font-weight: 600;
                 horizontal-alignment: center;
-            }
-
-            Text {
-                text: root.widget.image_missing_file
-                    ? "The original file was moved or deleted."
-                    : "Select a PNG, JPG, WebP, or BMP photo.";
-                color: #94a3b8;
-                font-size: 11px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
+                overflow: elide;
             }
 
             HorizontalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 108px;
+                    width: 104px;
                     height: 26px;
                     border-radius: 13px;
                     background: empty-pick-touch.has-hover ? #38bdf855 : #ffffff22;
@@ -702,6 +729,15 @@ component ImageWidgetCard inherits Rectangle {
                 }
             }
         }
+    }
+
+    // 3. Edit Mode Only Controls (Hidden completely in Normal Mode!)
+    if root.edit-mode : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
 
         // Prev / Next overlay arrows when multiple images exist
         if root.widget.image_count > 1 : Rectangle {
@@ -710,7 +746,9 @@ component ImageWidgetCard inherits Rectangle {
             width: 24px;
             height: 24px;
             border-radius: 12px;
-            background: prev-img-touch.has-hover ? #000000aa : #00000066;
+            background: prev-img-touch.has-hover ? #000000cc : #00000088;
+            border-width: 1px;
+            border-color: #ffffff33;
             Text {
                 text: "‹";
                 color: #ffffff;
@@ -731,7 +769,9 @@ component ImageWidgetCard inherits Rectangle {
             width: 24px;
             height: 24px;
             border-radius: 12px;
-            background: next-img-touch.has-hover ? #000000aa : #00000066;
+            background: next-img-touch.has-hover ? #000000cc : #00000088;
+            border-width: 1px;
+            border-color: #ffffff33;
             Text {
                 text: "›";
                 color: #ffffff;
@@ -745,143 +785,177 @@ component ImageWidgetCard inherits Rectangle {
                 clicked => { root.step-image(root.widget.id, 1); }
             }
         }
-    }
 
-    // Bottom Controls Bar: Choose, +Add, Mode (Cover/Contain/Stretch), Slideshow, Clear
-    HorizontalLayout {
-        x: 8px;
-        y: parent.height - 30px;
-        width: parent.width - 32px;
-        height: 24px;
-        spacing: 4px;
-        alignment: start;
-
-        // Replace / Select Image
+        // Compact Bottom Editing Bar (Leave 22px on right for resize handle)
         Rectangle {
-            height: 20px;
-            width: 48px;
-            border-radius: 10px;
-            background: pick-touch.has-hover ? #ffffff28 : #ffffff14;
-            Text {
-                text: "Select";
-                color: #ffffff;
-                font-size: 10px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            pick-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.pick-image(root.widget.id, false); }
-            }
-        }
+            x: 4px;
+            y: parent.height - 28px;
+            width: Math.max(100px, parent.width - 26px);
+            height: 24px;
+            border-radius: 12px;
+            background: #0f141ee6;
+            border-width: 1px;
+            border-color: #ffffff2e;
+            clip: true;
 
-        // Add more images for slideshow
-        Rectangle {
-            height: 20px;
-            width: 38px;
-            border-radius: 10px;
-            background: add-img-touch.has-hover ? #ffffff28 : #ffffff14;
-            Text {
-                text: "+Img";
-                color: #ffffff;
-                font-size: 10px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            add-img-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.pick-image(root.widget.id, true); }
-            }
-        }
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                spacing: 3px;
+                alignment: start;
 
-        // Cycle Display Mode (Cover -> Contain -> Stretch)
-        Rectangle {
-            height: 20px;
-            width: 52px;
-            border-radius: 10px;
-            background: mode-touch.has-hover ? #38bdf844 : #ffffff14;
-            Text {
-                text: root.widget.image_display_mode == "contain"
-                    ? "Contain"
-                    : (root.widget.image_display_mode == "stretch" ? "Stretch" : "Cover");
-                color: #ffffff;
-                font-size: 10px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            mode-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    let next = root.widget.image_display_mode == "cover"
-                        ? "contain"
-                        : (root.widget.image_display_mode == "contain" ? "stretch" : "cover");
-                    root.set-display-mode(root.widget.id, next);
+                // Add / Change Image
+                Rectangle {
+                    height: 18px;
+                    width: 44px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: pick-touch.has-hover ? #38bdf855 : #ffffff1c;
+                    Text {
+                        text: root.widget.image_has_data ? "Change" : "Choose";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    pick-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.pick-image(root.widget.id, false); }
+                    }
                 }
-            }
-        }
 
-        // Slideshow toggle
-        if root.widget.image_count > 1 : Rectangle {
-            height: 20px;
-            width: 44px;
-            border-radius: 10px;
-            background: root.widget.image_slideshow_enabled ? #38bdf844 : (slide-touch.has-hover ? #ffffff28 : #ffffff14);
-            border-width: root.widget.image_slideshow_enabled ? 1px : 0px;
-            border-color: #38bdf8aa;
-            Text {
-                text: root.widget.image_slideshow_enabled ? "Slide" : "Pause";
-                color: #ffffff;
-                font-size: 10px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            slide-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.toggle-slideshow(root.widget.id); }
-            }
-        }
+                // Append Image (+Add)
+                if parent.width > 230px : Rectangle {
+                    height: 18px;
+                    width: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: add-img-touch.has-hover ? #ffffff30 : #ffffff18;
+                    Text {
+                        text: "+Add";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    add-img-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.pick-image(root.widget.id, true); }
+                    }
+                }
 
-        // Slideshow interval cycle
-        if root.widget.image_count > 1 && root.widget.image_slideshow_enabled : Rectangle {
-            height: 20px;
-            width: 32px;
-            border-radius: 10px;
-            background: intv-touch.has-hover ? #ffffff28 : #ffffff14;
-            Text {
-                text: root.widget.image_slideshow_interval + "s";
-                color: #ffffff;
-                font-size: 10px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            intv-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.cycle-slideshow-interval(root.widget.id); }
-            }
-        }
+                // Cover mode button
+                Rectangle {
+                    height: 18px;
+                    width: 36px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: root.widget.image_display_mode == "cover" ? #38bdf866 : (cov-touch.has-hover ? #ffffff28 : #ffffff12);
+                    Text {
+                        text: "Cover";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: root.widget.image_display_mode == "cover" ? 700 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    cov-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-display-mode(root.widget.id, "cover"); }
+                    }
+                }
 
-        // Remove current image reference (never deletes file on disk)
-        if root.widget.image_count > 0 : Rectangle {
-            height: 20px;
-            width: 36px;
-            border-radius: 10px;
-            background: clr-img-touch.has-hover ? #e0383888 : #ffffff14;
-            Text {
-                text: "Clear";
-                color: #ffffff;
-                font-size: 10px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            clr-img-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.remove-current-image(root.widget.id); }
+                // Contain mode button
+                Rectangle {
+                    height: 18px;
+                    width: 42px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: root.widget.image_display_mode == "contain" ? #38bdf866 : (cnt-touch.has-hover ? #ffffff28 : #ffffff12);
+                    Text {
+                        text: "Contain";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: root.widget.image_display_mode == "contain" ? 700 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    cnt-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-display-mode(root.widget.id, "contain"); }
+                    }
+                }
+
+                // Stretch mode button
+                Rectangle {
+                    height: 18px;
+                    width: 42px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: root.widget.image_display_mode == "stretch" ? #38bdf866 : (str-touch.has-hover ? #ffffff28 : #ffffff12);
+                    Text {
+                        text: "Stretch";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: root.widget.image_display_mode == "stretch" ? 700 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    str-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-display-mode(root.widget.id, "stretch"); }
+                    }
+                }
+
+                // Slideshow toggle
+                if root.widget.image_count > 1 && parent.width > 260px : Rectangle {
+                    height: 18px;
+                    width: 34px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: root.widget.image_slideshow_enabled ? #38bdf855 : (slide-touch.has-hover ? #ffffff28 : #ffffff14);
+                    Text {
+                        text: root.widget.image_slideshow_enabled ? (root.widget.image_slideshow_interval + "s") : "Slide";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    slide-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (!root.widget.image_slideshow_enabled) {
+                                root.toggle-slideshow(root.widget.id);
+                            } else {
+                                root.cycle-slideshow-interval(root.widget.id);
+                            }
+                        }
+                    }
+                }
+
+                // Clear current image reference (never deletes file on disk)
+                if root.widget.image_count > 0 && parent.width > 280px : Rectangle {
+                    height: 18px;
+                    width: 32px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: clr-img-touch.has-hover ? #e0383888 : #ffffff14;
+                    Text {
+                        text: "Clear";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    clr-img-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.remove-current-image(root.widget.id); }
+                    }
+                }
             }
         }
     }
@@ -1752,34 +1826,47 @@ component TodoListWidgetCard inherits Rectangle {
 // Component: WorkspaceAdjacentWidgets
 // Lazily instantiated ONLY when an adjacent workspace enters the
 // visible viewport during horizontal scrolling or cross-workspace drag.
+// Uses unified grid cell coordinates (grid_col, grid_row, col_span, row_span).
 // -------------------------------------------------------------
 component WorkspaceAdjacentWidgets inherits Rectangle {
     in property <[WidgetItemUi]> ws-widgets: [];
+    in property <length> grid-left: 96px;
+    in property <length> top-margin: 80px;
+    in property <length> cell-width: 128px;
+    in property <length> cell-height: 122px;
+    in property <length> h-gap: 52px;
+    in property <length> v-gap: 40px;
+    in property <bool> edit-mode: false;
 
     for w in root.ws-widgets : Rectangle {
-        x: w.x;
-        y: w.y;
-        width: w.w;
-        height: w.h;
-        border-radius: 22px;
-        background: #161a24cc;
-        border-width: 1px;
-        border-color: #ffffff26;
-        clip: true;
+        property <bool> is-clean-image: w.widget_type == "image" && !root.edit-mode && w.image_has_data;
+
+        x: root.grid-left + w.grid_col * (root.cell-width + root.h-gap);
+        y: root.top-margin + w.grid_row * (root.cell-height + root.v-gap);
+        width: w.col_span * root.cell-width + (w.col_span - 1) * root.h-gap;
+        height: w.row_span * root.cell-height + (w.row_span - 1) * root.v-gap;
+        border-radius: self.is-clean-image ? 0px : 22px;
+        background: self.is-clean-image ? transparent : #161a24cc;
+        border-width: self.is-clean-image ? 0px : 1px;
+        border-color: self.is-clean-image ? transparent : #ffffff26;
+        clip: !self.is-clean-image || w.image_display_mode != "contain";
 
         if w.widget_type == "clock" : VerticalLayout {
-            padding: 16px;
+            padding: 12px;
             alignment: center;
             Text {
                 text: w.clock_time;
                 color: #ffffff;
-                font-size: 32px;
+                font-size: (w.col_span <= 1) ? 20px : 30px;
                 font-weight: 700;
+                horizontal-alignment: center;
             }
             Text {
                 text: w.clock_date;
                 color: #cbd5e1;
-                font-size: 12px;
+                font-size: (w.col_span <= 1) ? 10px : 12px;
+                horizontal-alignment: center;
+                overflow: elide;
             }
         }
 
@@ -1787,7 +1874,9 @@ component WorkspaceAdjacentWidgets inherits Rectangle {
             width: 100%;
             height: 100%;
             source: w.image_data;
-            image-fit: cover;
+            image-fit: w.image_display_mode == "contain"
+                ? ImageFit.contain
+                : (w.image_display_mode == "stretch" ? ImageFit.fill : ImageFit.cover);
         }
 
         if w.widget_type == "sticky_notes" : VerticalLayout {
@@ -1840,13 +1929,14 @@ export component LauncherWindow inherits Window {
     in property <[GridItem]> prev-workspace-items: [];
     in property <[GridItem]> next-workspace-items: [];
 
-    // Independent Widget Layer models (virtualized per workspace)
+    // Unified Grid Widget models (virtualized per workspace)
     in property <[WidgetItemUi]> active-widgets: [];
     in property <[WidgetItemUi]> prev-workspace-widgets: [];
     in property <[WidgetItemUi]> next-workspace-widgets: [];
+    in property <int> total-grid-rows: 1;
     in-out property <bool> widget-picker-open: false;
 
-    // Widget Drag & Resize State
+    // Widget Drag & Resize State (Unified Grid Coordinates + Pixel Preview)
     property <bool> is-widget-dragging: false;
     property <bool> is-widget-resizing: false;
     property <string> active-drag-widget-id: "";
@@ -1861,6 +1951,10 @@ export component LauncherWindow inherits Window {
     property <length> widget-preview-y: 0px;
     property <length> widget-preview-w: 0px;
     property <length> widget-preview-h: 0px;
+    property <int> widget-resolved-col: 0;
+    property <int> widget-resolved-row: 0;
+    property <int> widget-resolved-col-span: 2;
+    property <int> widget-resolved-row-span: 2;
     property <int> widget-drag-ws-delta: 0;
     property <int> widget-edge-dir: 0;
 
@@ -1960,12 +2054,15 @@ export component LauncherWindow inherits Window {
     callback delete-workspace(string);
     callback move-app-to-workspace(string, int, int);
 
-    // Widget System Callbacks
+    // Widget System Callbacks (Unified Grid Coordinate System)
     callback add-widget(string, int, int); // (widget_type, screen_w, screen_h)
     callback remove-widget(string);
-    callback move-widget(string, int, int, int, int); // (widget_id, x, y, screen_w, screen_h)
-    callback resize-widget(string, int, int, int, int); // (widget_id, w, h, screen_w, screen_h)
-    callback move-widget-to-workspace(string, int, int, int, int, int); // (widget_id, target_ws_idx, x, y, screen_w, screen_h)
+    callback move-widget(string, int, int, int, int); // (widget_id, grid_col, grid_row, columns, screen_w)
+    callback resize-widget(string, int, int, int, int); // (widget_id, col_span, row_span, columns, screen_w)
+    callback move-widget-to-workspace(string, int, int, int, int, int); // (widget_id, target_ws_idx, grid_col, grid_row, columns, screen_w)
+    callback resolve-widget-preview(string, int, int, int, int, int, int, int) -> WidgetPlacementPreview;
+    callback resolve-app-drag-preview(int, int, int, int, int, int) -> AppDragPreview;
+    callback notify-grid-columns-changed(int, int);
 
     // Clock & Date Widget Callbacks
     callback widget-clock-toggle-24h(string);
@@ -2149,6 +2246,20 @@ export component LauncherWindow inherits Window {
                 let target-ws = root.active-workspace-index + next-delta;
                 if (target-ws >= 0 && target-ws < root.workspace-count && next-delta >= -1 && next-delta <= 1) {
                     root.widget-drag-ws-delta = next-delta;
+                    let resolved = root.resolve-widget-preview(
+                        root.active-drag-widget-id,
+                        next-delta,
+                        Math.round(root.widget-preview-x / 1px),
+                        Math.round(root.widget-preview-y / 1px),
+                        Math.round(root.widget-preview-w / 1px),
+                        Math.round(root.widget-preview-h / 1px),
+                        root.columns,
+                        Math.round(root.width / 1px)
+                    );
+                    root.widget-resolved-col = resolved.grid_col;
+                    root.widget-resolved-row = resolved.grid_row;
+                    root.widget-resolved-col-span = resolved.col_span;
+                    root.widget-resolved-row-span = resolved.row_span;
                     if (next-delta == 1) {
                         if (root.workspace-offset-x > -2px) {
                             root.workspace-offset-x = -2px;
@@ -2222,14 +2333,16 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
-    // Main Scrollable & Horizontally Pageable Home Screen Grid
+    // Main Scrollable & Horizontally Pageable Unified Home Screen Grid
+    // (Shared coordinate system for both Application Icons and Widgets)
     // ---------------------------------------------------------
     flickable := Flickable {
         width: root.width;
         height: root.height;
         viewport-width: root.width;
-        viewport-height: Math.max(self.height, root.top-margin + root.rows * root.cell-height + Math.max(0, root.rows - 1) * root.v-gap + root.bottom-margin);
-        interactive: !root.ws-pan-active && !root.is-dragging;
+        property <int> effective-rows: Math.max(root.rows, root.total-grid-rows);
+        viewport-height: Math.max(self.height, root.top-margin + self.effective-rows * root.cell-height + Math.max(0, self.effective-rows - 1) * root.v-gap + root.bottom-margin);
+        interactive: !root.ws-pan-active && !root.is-dragging && !root.is-widget-dragging && !root.is-widget-resizing;
 
         // Desktop Background Context Menu & Horizontal Workspace Drag Sensor
         background-touch := TouchArea {
@@ -2243,7 +2356,7 @@ export component LauncherWindow inherits Window {
                             root.workspace-edit-name = root.active-workspace-name;
                             root.workspace-renaming = false;
                         }
-                        if (!root.modal-open && !root.confirm-delete-workspace-open && !root.is-dragging) {
+                        if (!root.modal-open && !root.confirm-delete-workspace-open && !root.is-dragging && !root.is-widget-dragging && !root.is-widget-resizing) {
                             ws-snap-timer.running = false;
                             root.ws-pan-pending = true;
                             root.ws-pan-active = false;
@@ -2368,6 +2481,21 @@ export component LauncherWindow inherits Window {
             edit-mode: root.edit-mode;
         }
 
+        if (root.workspace-offset-x > 1px || root.widget-drag-ws-delta < 0) && root.active-workspace-index > 0 : WorkspaceAdjacentWidgets {
+            x: root.workspace-offset-x - root.width;
+            y: 0px;
+            width: root.width;
+            height: parent.viewport-height;
+            ws-widgets: root.prev-workspace-widgets;
+            grid-left: root.grid-left;
+            top-margin: root.top-margin;
+            cell-width: root.cell-width;
+            cell-height: root.cell-height;
+            h-gap: root.h-gap;
+            v-gap: root.v-gap;
+            edit-mode: root.edit-mode;
+        }
+
         // -----------------------------------------------------
         // Virtualized Adjacent Workspace: Next Page (Right)
         // Instantiated ONLY when entering the visible viewport!
@@ -2389,12 +2517,27 @@ export component LauncherWindow inherits Window {
             edit-mode: root.edit-mode;
         }
 
+        if (root.workspace-offset-x < -1px || root.widget-drag-ws-delta > 0) && root.active-workspace-index < root.workspace-count - 1 : WorkspaceAdjacentWidgets {
+            x: root.workspace-offset-x + root.width;
+            y: 0px;
+            width: root.width;
+            height: parent.viewport-height;
+            ws-widgets: root.next-workspace-widgets;
+            grid-left: root.grid-left;
+            top-margin: root.top-margin;
+            cell-width: root.cell-width;
+            cell-height: root.cell-height;
+            h-gap: root.h-gap;
+            v-gap: root.v-gap;
+            edit-mode: root.edit-mode;
+        }
+
         // -----------------------------------------------------
-        // Active Workspace Application Grid
+        // Active Workspace Application Grid (Unified Grid Cells)
         // -----------------------------------------------------
         for item[i] in root.items: Rectangle {
-            x: root.grid-left + Math.mod(i, root.columns) * (root.cell-width + root.h-gap);
-            y: root.top-margin + Math.floor(i / root.columns) * (root.cell-height + root.v-gap);
+            x: root.grid-left + item.grid_col * (root.cell-width + root.h-gap);
+            y: root.top-margin + item.grid_row * (root.cell-height + root.v-gap);
             width: root.cell-width;
             height: root.cell-height;
 
@@ -2476,7 +2619,7 @@ export component LauncherWindow inherits Window {
                                     root.drag-workspace-delta = 0;
                                     root.workspace-offset-x = 0px;
                                     ws-snap-timer.running = false;
-                                    if (!src-item.is-group && target-ws-idx >= 0 && target-ws-idx < root.workspace-count) {
+                                    if (!src-item.is-group && target-ws-idx >= 0 && target-ws-idx < root.workspace-count && root.drop-slot >= 0) {
                                         root.move-app-to-workspace(src-item.id, target-ws-idx, slot);
                                     }
                                 } else if (root.drag-onto-item && root.drag-target-index >= 0 && root.drag-target-index < root.items.length) {
@@ -2598,80 +2741,29 @@ export component LauncherWindow inherits Window {
                             }
                         }
 
-                        // Calculate nearest grid cell in the currently targeted workspace
-                        let pitch-x = root.cell-width + root.h-gap;
-                        let pitch-y = root.cell-height + root.v-gap;
-                        let raw-col = Math.floor((cur-x - root.grid-left + pitch-x / 2) / pitch-x);
-                        let raw-row = Math.floor((cur-y - root.top-margin + pitch-y / 2) / pitch-y);
-                        let col-clamped = Math.max(0, Math.min(root.columns - 1, raw-col));
-                        let row-clamped = Math.max(0, raw-row);
-                        let raw-cell-idx = row-clamped * root.columns + col-clamped;
-
-                        let target-len = (root.drag-workspace-delta < 0)
-                            ? root.prev-workspace-items.length
-                            : ((root.drag-workspace-delta > 0) ? root.next-workspace-items.length : root.items.length);
-
-                        if (root.drag-workspace-delta != 0 && target-len == 0) {
-                            // Destination adjacent workspace is empty: show insertion line at slot 0
-                            root.drag-onto-item = false;
-                            root.drop-slot = 0;
-                            root.drop-indicator-x = root.grid-left - 6px;
-                            let line-h = 60px;
-                            root.drop-indicator-y = root.top-margin + (root.icon-size - line-h) / 2 - 4px;
-                            root.drop-indicator-h = line-h;
-                            root.drop-indicator-visible = true;
+                        // Resolve unified grid placement (respecting occupied multi-cell widgets)
+                        let preview = root.resolve-app-drag-preview(
+                            Math.round(cur-x / 1px),
+                            Math.round(cur-y / 1px),
+                            root.drag-source-index,
+                            root.drag-workspace-delta,
+                            root.columns,
+                            Math.round(root.width / 1px)
+                        );
+                        if (preview.valid) {
+                            root.drag-onto-item = preview.drag_onto_item;
+                            root.drag-target-index = preview.drag_target_index;
+                            root.drop-slot = preview.drop_slot;
+                            root.drop-indicator-visible = preview.drop_indicator_visible;
+                            root.drop-indicator-x = preview.drop_indicator_x;
+                            root.drop-indicator-y = preview.drop_indicator_y;
+                            root.drop-indicator-h = preview.drop_indicator_h;
                         } else {
-                            let cell-idx = Math.min(Math.max(0, target-len - 1), raw-cell-idx);
-                            let col = Math.mod(cell-idx, root.columns);
-                            let row = Math.floor(cell-idx / root.columns);
-
-                            let cell-x = root.grid-left + col * pitch-x;
-                            let cell-y = root.top-margin + row * pitch-y;
-                            let cell-center-x = cell-x + root.cell-width / 2;
-                            let cell-center-y = cell-y + root.icon-size / 2;
-                            let dist-x = Math.abs(cur-x - cell-center-x);
-                            let dist-y = Math.abs(cur-y - cell-center-y);
-
-                            // Check grouping candidate (only when on active workspace)
-                            let src-idx = root.drag-source-index;
-                            if (root.drag-workspace-delta == 0 && cell-idx >= 0 && cell-idx < root.items.length && cell-idx != src-idx && dist-x < 34px && dist-y < 34px) {
-                                let tgt-item = root.items[cell-idx];
-                                if (tgt-item.is-group || (!src-item.is-group && !tgt-item.is-group)) {
-                                    root.drag-target-index = cell-idx;
-                                    root.drag-onto-item = true;
-                                    root.drop-indicator-visible = false;
-                                } else {
-                                    root.drag-onto-item = false;
-                                }
-                            } else {
-                                root.drag-onto-item = false;
-                            }
-
-                            // If not grouping, display drop insertion line
-                            if (!root.drag-onto-item && cell-idx >= 0 && cell-idx < target-len) {
-                                root.drag-target-index = cell-idx;
-                                if (cur-x < cell-center-x) {
-                                    root.drop-slot = cell-idx;
-                                    if (col == 0) {
-                                        root.drop-indicator-x = cell-x - 6px;
-                                    } else {
-                                        root.drop-indicator-x = cell-x - (root.h-gap / 2) - 2px;
-                                    }
-                                } else {
-                                    root.drop-slot = cell-idx + 1;
-                                    if (col == root.columns - 1) {
-                                        root.drop-indicator-x = cell-x + root.cell-width + 2px;
-                                    } else {
-                                        root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
-                                    }
-                                }
-                                let line-h = 60px;
-                                root.drop-indicator-y = cell-y + (root.icon-size - line-h) / 2 - 4px;
-                                root.drop-indicator-h = line-h;
-                                root.drop-indicator-visible = true;
-                            } else if (!root.drag-onto-item) {
-                                root.drop-indicator-visible = false;
-                            }
+                            // Cursor is over an occupied multi-cell widget area: prevent invalid overlap
+                            root.drag-onto-item = false;
+                            root.drag-target-index = -1;
+                            root.drop-slot = -1;
+                            root.drop-indicator-visible = false;
                         }
                     }
                 }
@@ -2751,6 +2843,391 @@ export component LauncherWindow inherits Window {
             }
         }
 
+        // -----------------------------------------------------
+        // Visual Snapped Grid-Cell Placement Indicator while Moving or Resizing a Widget
+        // -----------------------------------------------------
+        if root.is-widget-dragging || root.is-widget-resizing : Rectangle {
+            x: root.grid-left + root.widget-resolved-col * (root.cell-width + root.h-gap);
+            y: root.top-margin + root.widget-resolved-row * (root.cell-height + root.v-gap);
+            width: root.widget-resolved-col-span * root.cell-width + (root.widget-resolved-col-span - 1) * root.h-gap;
+            height: root.widget-resolved-row-span * root.cell-height + (root.widget-resolved-row-span - 1) * root.v-gap;
+            border-radius: 22px;
+            background: #38bdf81c;
+            border-width: 2px;
+            border-color: #38bdf8cc;
+
+            animate x { duration: 90ms; easing: ease-out; }
+            animate y { duration: 90ms; easing: ease-out; }
+            animate width { duration: 90ms; easing: ease-out; }
+            animate height { duration: 90ms; easing: ease-out; }
+        }
+
+        // -----------------------------------------------------
+        // Active Workspace Widgets (Unified Home Screen Grid Cells)
+        // -----------------------------------------------------
+        for w[widx] in root.active-widgets : w-card := Rectangle {
+            property <bool> is-this-dragging: root.is-widget-dragging && root.active-drag-widget-id == w.id;
+            property <bool> is-this-resizing: root.is-widget-resizing && root.active-drag-widget-id == w.id;
+            property <bool> is-image-widget: w.widget_type == "image";
+            property <bool> show-widget-chrome: !self.is-image-widget || root.edit-mode;
+
+            property <length> grid-x: root.grid-left + w.grid_col * (root.cell-width + root.h-gap);
+            property <length> grid-y: root.top-margin + w.grid_row * (root.cell-height + root.v-gap);
+            property <length> grid-w: w.col_span * root.cell-width + (w.col_span - 1) * root.h-gap;
+            property <length> grid-h: w.row_span * root.cell-height + (w.row_span - 1) * root.v-gap;
+
+            x: self.is-this-dragging ? root.widget-preview-x : (root.workspace-offset-x + self.grid-x);
+            y: self.is-this-dragging ? root.widget-preview-y : self.grid-y;
+            width: self.is-this-resizing ? root.widget-preview-w : self.grid-w;
+            height: self.is-this-resizing ? root.widget-preview-h : self.grid-h;
+
+            border-radius: self.is-image-widget
+                ? (root.edit-mode ? 16px : 0px)
+                : 22px;
+            clip: !self.is-image-widget || root.edit-mode || (w.image_has_data && w.image_display_mode != "contain");
+
+            // Image Widget in Normal Mode has a completely transparent container (no card background or border)
+            background: self.is-image-widget
+                ? (root.edit-mode ? #0f141e3c : transparent)
+                : (w.widget_type == "sticky_notes"
+                    ? (w.sticky_color == "blue" ? #152b3de0
+                        : (w.sticky_color == "green" ? #142e24e0
+                        : (w.sticky_color == "pink" ? #351829e0
+                        : (w.sticky_color == "purple" ? #261a3ae0
+                        : (w.sticky_color == "slate" ? #1a1f2be0 : #332a14e0)))))
+                    : #151923d8);
+            border-width: self.is-image-widget
+                ? (root.edit-mode ? ((self.is-this-dragging || self.is-this-resizing) ? 2px : 1.5px) : 0px)
+                : ((self.is-this-dragging || self.is-this-resizing) ? 2px : 1px);
+            border-color: self.is-image-widget
+                ? (root.edit-mode ? #38bdf8aa : transparent)
+                : ((self.is-this-dragging || self.is-this-resizing) ? #38bdf8ee : #ffffff2c);
+            opacity: self.is-this-dragging ? 0.90 : 1.0;
+
+            // Absorb clicks inside non-image widgets or when editing
+            if !self.is-image-widget || root.edit-mode || !w.image_has_data : TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
+                }
+                scroll-event(event) => {
+                    return accept;
+                }
+            }
+
+            // Widget Content Body (Dispatched to Modular Widget Components)
+            // Note: ImageWidgetCard occupies 100% of the widget grid space (y: 0px, height: parent.height).
+            Rectangle {
+                x: 0px;
+                y: self.is-image-body ? 0px : 28px;
+                width: parent.width;
+                height: self.is-image-body ? parent.height : (parent.height - 28px);
+                property <bool> is-image-body: w.widget_type == "image";
+
+                if w.widget_type == "clock" : ClockWidgetCard {
+                    width: 100%;
+                    height: 100%;
+                    widget: w;
+                    toggle-24h(id) => { root.widget-clock-toggle-24h(id); }
+                    toggle-seconds(id) => { root.widget-clock-toggle-seconds(id); }
+                    toggle-weekday(id) => { root.widget-clock-toggle-weekday(id); }
+                    cycle-date-format(id) => { root.widget-clock-cycle-date-format(id); }
+                }
+
+                if w.widget_type == "image" : ImageWidgetCard {
+                    width: 100%;
+                    height: 100%;
+                    widget: w;
+                    edit-mode: root.edit-mode;
+                    pick-image(id, append) => { root.widget-image-pick(id, append); }
+                    remove-current-image(id) => { root.widget-image-remove-current(id); }
+                    step-image(id, delta) => { root.widget-image-step(id, delta); }
+                    set-display-mode(id, mode) => { root.widget-image-set-mode(id, mode); }
+                    toggle-slideshow(id) => { root.widget-image-toggle-slideshow(id); }
+                    cycle-slideshow-interval(id) => { root.widget-image-cycle-interval(id); }
+                }
+
+                if w.widget_type == "sticky_notes" : StickyNotesWidgetCard {
+                    width: 100%;
+                    height: 100%;
+                    widget: w;
+                    add-note(id) => { root.widget-sticky-add-note(id); }
+                    delete-note(id, idx) => { root.widget-sticky-delete-note(id, idx); }
+                    select-note(id, idx) => { root.widget-sticky-select-note(id, idx); }
+                    update-note(id, title, content, save-now) => { root.widget-sticky-update-note(id, title, content, save-now); }
+                    set-color(id, col) => { root.widget-sticky-set-color(id, col); }
+                    set-format-mode(id, mode) => { root.widget-sticky-set-format-mode(id, mode); }
+                    add-checklist-item(id, text) => { root.widget-sticky-add-check(id, text); }
+                    toggle-checklist-item(id, cid) => { root.widget-sticky-toggle-check(id, cid); }
+                    delete-checklist-item(id, cid) => { root.widget-sticky-delete-check(id, cid); }
+                }
+
+                if w.widget_type == "todo_list" : TodoListWidgetCard {
+                    width: 100%;
+                    height: 100%;
+                    widget: w;
+                    add-task(id, title, prio, due) => { root.widget-todo-add-task(id, title, prio, due); }
+                    toggle-task(id, tid) => { root.widget-todo-toggle-task(id, tid); }
+                    edit-task(id, tid, title) => { root.widget-todo-edit-task(id, tid, title); }
+                    delete-task(id, tid) => { root.widget-todo-delete-task(id, tid); }
+                    reorder-task(id, tid, dir) => { root.widget-todo-reorder-task(id, tid, dir); }
+                    cycle-task-priority(id, tid) => { root.widget-todo-cycle-priority(id, tid); }
+                    cycle-task-due-date(id, tid) => { root.widget-todo-cycle-due-date(id, tid); }
+                    clear-completed(id) => { root.widget-todo-clear-completed(id); }
+                }
+            }
+
+            // Top Widget Header Bar (Drag Handle + Title + Remove Button)
+            // Hidden for Image Widget in Normal Mode; shown in Edit Mode or for standard card widgets.
+            if self.show-widget-chrome : Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 28px;
+                background: self.is-img-hdr
+                    ? (header-drag-touch.has-hover ? #0f172add : #0f172ab8)
+                    : (header-drag-touch.has-hover ? #ffffff12 : #ffffff06);
+                property <bool> is-img-hdr: w.widget_type == "image";
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        Image {
+                            source: @image-url("../assets/icons/grip-vertical.svg");
+                            width: 11px;
+                            height: 11px;
+                            y: (parent.height - self.height) / 2;
+                            opacity: 0.65;
+                        }
+
+                        Text {
+                            text: w.widget_type == "clock"
+                                ? "Clock & Date"
+                                : (w.widget_type == "sticky_notes"
+                                    ? "Sticky Notes"
+                                    : (w.widget_type == "todo_list" ? "To-do List" : "Image"));
+                            color: #ffffffc8;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Drag Sensor on Header Bar
+                header-drag-touch := TouchArea {
+                    width: parent.width - 32px;
+                    height: parent.height;
+                    mouse-cursor: move;
+
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.left) {
+                            if (event.kind == PointerEventKind.down) {
+                                root.active-drag-widget-id = w.id;
+                                root.active-drag-widget-index = widx;
+                                root.widget-orig-x = w-card.grid-x;
+                                root.widget-orig-y = w-card.grid-y;
+                                root.widget-orig-w = w-card.grid-w;
+                                root.widget-orig-h = w-card.grid-h;
+                                root.widget-preview-x = w-card.grid-x;
+                                root.widget-preview-y = w-card.grid-y;
+                                root.widget-preview-w = w-card.grid-w;
+                                root.widget-preview-h = w-card.grid-h;
+                                root.widget-resolved-col = w.grid_col;
+                                root.widget-resolved-row = w.grid_row;
+                                root.widget-resolved-col-span = w.col_span;
+                                root.widget-resolved-row-span = w.row_span;
+                                root.widget-drag-start-mouse-x = self.mouse-x;
+                                root.widget-drag-start-mouse-y = self.mouse-y;
+                                root.widget-drag-ws-delta = 0;
+                                root.widget-edge-dir = 0;
+                                root.is-widget-dragging = true;
+                            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                                edge-switch-timer.running = false;
+                                root.widget-edge-dir = 0;
+                                if (root.is-widget-dragging) {
+                                    root.is-widget-dragging = false;
+                                    let scr-w = Math.round(root.width / 1px);
+                                    if (root.widget-drag-ws-delta != 0) {
+                                        let target-ws = root.active-workspace-index + root.widget-drag-ws-delta;
+                                        root.widget-drag-ws-delta = 0;
+                                        root.workspace-offset-x = 0px;
+                                        ws-snap-timer.running = false;
+                                        if (target-ws >= 0 && target-ws < root.workspace-count) {
+                                            root.move-widget-to-workspace(w.id, target-ws, root.widget-resolved-col, root.widget-resolved-row, root.columns, scr-w);
+                                        }
+                                    } else {
+                                        root.move-widget(w.id, root.widget-resolved-col, root.widget-resolved-row, root.columns, scr-w);
+                                    }
+                                    root.active-drag-widget-id = "";
+                                }
+                            }
+                        }
+                    }
+
+                    moved => {
+                        if (root.is-widget-dragging && root.active-drag-widget-id == w.id) {
+                            let dx = self.mouse-x - root.widget-drag-start-mouse-x;
+                            let dy = self.mouse-y - root.widget-drag-start-mouse-y;
+                            let next-x = Math.max(24px, Math.min(root.width - w-card.grid-w - 24px, root.widget-preview-x + dx));
+                            let next-y = Math.max(48px, root.widget-preview-y + dy);
+                            root.widget-preview-x = next-x;
+                            root.widget-preview-y = next-y;
+
+                            let resolved = root.resolve-widget-preview(
+                                w.id,
+                                root.widget-drag-ws-delta,
+                                Math.round(next-x / 1px),
+                                Math.round(next-y / 1px),
+                                Math.round(w-card.grid-w / 1px),
+                                Math.round(w-card.grid-h / 1px),
+                                root.columns,
+                                Math.round(root.width / 1px)
+                            );
+                            root.widget-resolved-col = resolved.grid_col;
+                            root.widget-resolved-row = resolved.grid_row;
+                            root.widget-resolved-col-span = resolved.col_span;
+                            root.widget-resolved-row-span = resolved.row_span;
+
+                            let abs-cursor-x = next-x + self.mouse-x;
+                            if (abs-cursor-x < 54px && (root.active-workspace-index + root.widget-drag-ws-delta) > 0 && root.widget-drag-ws-delta > -1) {
+                                if (root.widget-edge-dir != -1) {
+                                    root.widget-edge-dir = -1;
+                                    edge-switch-timer.running = true;
+                                }
+                            } else if (abs-cursor-x > root.width - 54px && (root.active-workspace-index + root.widget-drag-ws-delta) < (root.workspace-count - 1) && root.widget-drag-ws-delta < 1) {
+                                if (root.widget-edge-dir != 1) {
+                                    root.widget-edge-dir = 1;
+                                    edge-switch-timer.running = true;
+                                }
+                            } else {
+                                root.widget-edge-dir = 0;
+                                edge-switch-timer.running = false;
+                            }
+                        }
+                    }
+                }
+
+                // Remove Widget Button (Removes launcher instance only; never deletes external files)
+                Rectangle {
+                    x: parent.width - 26px;
+                    y: 4px;
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: rm-w-touch.has-hover ? #e03838cc : #ffffff18;
+
+                    Image {
+                        source: @image-url("../assets/icons/x.svg");
+                        width: 10px;
+                        height: 10px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    rm-w-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.remove-widget(w.id); }
+                    }
+                }
+            }
+
+            // Bottom-Right Resize Handle (Hidden for Image Widget in Normal Mode; shown in Edit Mode)
+            if self.show-widget-chrome : Rectangle {
+                x: parent.width - 20px;
+                y: parent.height - 20px;
+                width: 20px;
+                height: 20px;
+                border-radius: 6px;
+                background: resize-touch.has-hover ? #38bdf855 : (w.widget_type == "image" ? #0f172acc : transparent);
+
+                // Diagonal resize grip indicator lines
+                Rectangle {
+                    x: 10px;
+                    y: 14px;
+                    width: 6px;
+                    height: 1.5px;
+                    background: #ffffffaa;
+                }
+                Rectangle {
+                    x: 14px;
+                    y: 10px;
+                    width: 1.5px;
+                    height: 6px;
+                    background: #ffffffaa;
+                }
+
+                resize-touch := TouchArea {
+                    mouse-cursor: nwse-resize;
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.left) {
+                            if (event.kind == PointerEventKind.down) {
+                                root.active-drag-widget-id = w.id;
+                                root.active-drag-widget-index = widx;
+                                root.widget-orig-x = w-card.grid-x;
+                                root.widget-orig-y = w-card.grid-y;
+                                root.widget-orig-w = w-card.grid-w;
+                                root.widget-orig-h = w-card.grid-h;
+                                root.widget-preview-x = w-card.grid-x;
+                                root.widget-preview-y = w-card.grid-y;
+                                root.widget-preview-w = w-card.grid-w;
+                                root.widget-preview-h = w-card.grid-h;
+                                root.widget-resolved-col = w.grid_col;
+                                root.widget-resolved-row = w.grid_row;
+                                root.widget-resolved-col-span = w.col_span;
+                                root.widget-resolved-row-span = w.row_span;
+                                root.widget-drag-start-mouse-x = self.mouse-x;
+                                root.widget-drag-start-mouse-y = self.mouse-y;
+                                root.is-widget-resizing = true;
+                            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                                if (root.is-widget-resizing) {
+                                    root.is-widget-resizing = false;
+                                    let scr-w = Math.round(root.width / 1px);
+                                    root.resize-widget(w.id, root.widget-resolved-col-span, root.widget-resolved-row-span, root.columns, scr-w);
+                                    root.active-drag-widget-id = "";
+                                }
+                            }
+                        }
+                    }
+                    moved => {
+                        if (root.is-widget-resizing && root.active-drag-widget-id == w.id) {
+                            let dx = self.mouse-x - root.widget-drag-start-mouse-x;
+                            let dy = self.mouse-y - root.widget-drag-start-mouse-y;
+                            let next-w = Math.max(w.min_w, Math.min(w.max_w, root.widget-preview-w + dx));
+                            let next-h = Math.max(w.min_h, Math.min(w.max_h, root.widget-preview-h + dy));
+                            root.widget-preview-w = next-w;
+                            root.widget-preview-h = next-h;
+
+                            let resolved = root.resolve-widget-preview(
+                                w.id,
+                                0,
+                                Math.round(w-card.grid-x / 1px),
+                                Math.round(w-card.grid-y / 1px),
+                                Math.round(next-w / 1px),
+                                Math.round(next-h / 1px),
+                                root.columns,
+                                Math.round(root.width / 1px)
+                            );
+                            root.widget-resolved-col = resolved.grid_col;
+                            root.widget-resolved-row = resolved.grid_row;
+                            root.widget-resolved-col-span = resolved.col_span;
+                            root.widget-resolved-row-span = resolved.row_span;
+                        }
+                    }
+                }
+            }
+        }
+
         // Visual Drop Insertion Indicator (Clean, Simple Neon Line without circular decorations)
         if root.drop-indicator-visible : Rectangle {
             x: root.drop-indicator-x;
@@ -2765,347 +3242,6 @@ export component LauncherWindow inherits Window {
 
             animate x { duration: 100ms; easing: ease-out; }
             animate y { duration: 100ms; easing: ease-out; }
-        }
-    }
-
-    // =========================================================
-    // Independent Widget Layer (Separate from Application Grid)
-    // =========================================================
-
-    // 1. Virtualized Adjacent Workspace Widgets: Previous Page (Left)
-    if (root.workspace-offset-x > 1px || root.widget-drag-ws-delta < 0) && root.active-workspace-index > 0 : WorkspaceAdjacentWidgets {
-        x: root.workspace-offset-x - root.width;
-        y: 0px;
-        width: root.width;
-        height: root.height;
-        ws-widgets: root.prev-workspace-widgets;
-    }
-
-    // 2. Virtualized Adjacent Workspace Widgets: Next Page (Right)
-    if (root.workspace-offset-x < -1px || root.widget-drag-ws-delta > 0) && root.active-workspace-index < root.workspace-count - 1 : WorkspaceAdjacentWidgets {
-        x: root.workspace-offset-x + root.width;
-        y: 0px;
-        width: root.width;
-        height: root.height;
-        ws-widgets: root.next-workspace-widgets;
-    }
-
-    // 3. Visual Snapped Placement Indicator while Moving or Resizing a Widget
-    if root.is-widget-dragging || root.is-widget-resizing : Rectangle {
-        x: Math.round(root.widget-preview-x / 24px) * 24px;
-        y: Math.round(root.widget-preview-y / 24px) * 24px;
-        width: Math.round(root.widget-preview-w / 24px) * 24px;
-        height: Math.round(root.widget-preview-h / 24px) * 24px;
-        border-radius: 22px;
-        background: #38bdf81c;
-        border-width: 2px;
-        border-color: #38bdf8cc;
-    }
-
-    // 4. Active Workspace Widgets
-    for w[widx] in root.active-widgets : Rectangle {
-        property <bool> is-this-dragging: root.is-widget-dragging && root.active-drag-widget-id == w.id;
-        property <bool> is-this-resizing: root.is-widget-resizing && root.active-drag-widget-id == w.id;
-
-        x: self.is-this-dragging ? root.widget-preview-x : (root.workspace-offset-x + w.x);
-        y: self.is-this-dragging ? root.widget-preview-y : w.y;
-        width: self.is-this-resizing ? root.widget-preview-w : w.w;
-        height: self.is-this-resizing ? root.widget-preview-h : w.h;
-        border-radius: 22px;
-        clip: true;
-
-        // Translucent frosted surface (tinted for Sticky Notes colors)
-        background: w.widget_type == "sticky_notes"
-            ? (w.sticky_color == "blue" ? #152b3de0
-                : (w.sticky_color == "green" ? #142e24e0
-                : (w.sticky_color == "pink" ? #351829e0
-                : (w.sticky_color == "purple" ? #261a3ae0
-                : (w.sticky_color == "slate" ? #1a1f2be0 : #332a14e0)))))
-            : #151923d8;
-        border-width: (self.is-this-dragging || self.is-this-resizing) ? 2px : 1px;
-        border-color: (self.is-this-dragging || self.is-this-resizing) ? #38bdf8ee : #ffffff2c;
-        opacity: self.is-this-dragging ? 0.90 : 1.0;
-
-        // Absorb clicks/wheel inside widget surface so they never leak to desktop background
-        TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => {
-                if (root.workspace-renaming) {
-                    root.workspace-edit-name = root.active-workspace-name;
-                    root.workspace-renaming = false;
-                }
-            }
-            scroll-event(event) => {
-                return accept;
-            }
-        }
-
-        // Top Widget Header Bar (Drag Handle + Title + Remove Button)
-        Rectangle {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            height: 28px;
-            background: header-drag-touch.has-hover ? #ffffff12 : #ffffff06;
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 8px;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-
-                    Image {
-                        source: @image-url("../assets/icons/grip-vertical.svg");
-                        width: 11px;
-                        height: 11px;
-                        y: (parent.height - self.height) / 2;
-                        opacity: 0.65;
-                    }
-
-                    Text {
-                        text: w.widget_type == "clock"
-                            ? "Clock & Date"
-                            : (w.widget_type == "sticky_notes"
-                                ? "Sticky Notes"
-                                : (w.widget_type == "todo_list" ? "To-do List" : "Image"));
-                        color: #ffffffc8;
-                        font-size: 11px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            // Drag Sensor on Header Bar
-            header-drag-touch := TouchArea {
-                width: parent.width - 32px;
-                height: parent.height;
-                mouse-cursor: move;
-
-                pointer-event(event) => {
-                    if (event.button == PointerEventButton.left) {
-                        if (event.kind == PointerEventKind.down) {
-                            root.active-drag-widget-id = w.id;
-                            root.active-drag-widget-index = widx;
-                            root.widget-orig-x = w.x;
-                            root.widget-orig-y = w.y;
-                            root.widget-orig-w = w.w;
-                            root.widget-orig-h = w.h;
-                            root.widget-preview-x = w.x;
-                            root.widget-preview-y = w.y;
-                            root.widget-preview-w = w.w;
-                            root.widget-preview-h = w.h;
-                            root.widget-drag-start-mouse-x = self.mouse-x;
-                            root.widget-drag-start-mouse-y = self.mouse-y;
-                            root.widget-drag-ws-delta = 0;
-                            root.widget-edge-dir = 0;
-                            root.is-widget-dragging = true;
-                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
-                            edge-switch-timer.running = false;
-                            root.widget-edge-dir = 0;
-                            if (root.is-widget-dragging) {
-                                root.is-widget-dragging = false;
-                                let final-x = Math.round(root.widget-preview-x / 1px);
-                                let final-y = Math.round(root.widget-preview-y / 1px);
-                                let scr-w = Math.round(root.width / 1px);
-                                let scr-h = Math.round(root.height / 1px);
-                                if (root.widget-drag-ws-delta != 0) {
-                                    let target-ws = root.active-workspace-index + root.widget-drag-ws-delta;
-                                    root.widget-drag-ws-delta = 0;
-                                    root.workspace-offset-x = 0px;
-                                    ws-snap-timer.running = false;
-                                    if (target-ws >= 0 && target-ws < root.workspace-count) {
-                                        root.move-widget-to-workspace(w.id, target-ws, final-x, final-y, scr-w, scr-h);
-                                    }
-                                } else {
-                                    root.move-widget(w.id, final-x, final-y, scr-w, scr-h);
-                                }
-                                root.active-drag-widget-id = "";
-                            }
-                        }
-                    }
-                }
-
-                moved => {
-                    if (root.is-widget-dragging && root.active-drag-widget-id == w.id) {
-                        let dx = self.mouse-x - root.widget-drag-start-mouse-x;
-                        let dy = self.mouse-y - root.widget-drag-start-mouse-y;
-                        let next-x = Math.max(48px, Math.min(root.width - w.w - 48px, root.widget-preview-x + dx));
-                        let next-y = Math.max(72px, Math.min(root.height - w.h - 64px, root.widget-preview-y + dy));
-                        root.widget-preview-x = next-x;
-                        root.widget-preview-y = next-y;
-
-                        let abs-cursor-x = next-x + self.mouse-x;
-                        if (abs-cursor-x < 54px && (root.active-workspace-index + root.widget-drag-ws-delta) > 0 && root.widget-drag-ws-delta > -1) {
-                            if (root.widget-edge-dir != -1) {
-                                root.widget-edge-dir = -1;
-                                edge-switch-timer.running = true;
-                            }
-                        } else if (abs-cursor-x > root.width - 54px && (root.active-workspace-index + root.widget-drag-ws-delta) < (root.workspace-count - 1) && root.widget-drag-ws-delta < 1) {
-                            if (root.widget-edge-dir != 1) {
-                                root.widget-edge-dir = 1;
-                                edge-switch-timer.running = true;
-                            }
-                        } else {
-                            root.widget-edge-dir = 0;
-                            edge-switch-timer.running = false;
-                        }
-                    }
-                }
-            }
-
-            // Remove Widget Button (Removes launcher instance only; never deletes external files)
-            Rectangle {
-                x: parent.width - 26px;
-                y: 4px;
-                width: 20px;
-                height: 20px;
-                border-radius: 10px;
-                background: rm-w-touch.has-hover ? #e03838cc : #ffffff14;
-
-                Image {
-                    source: @image-url("../assets/icons/x.svg");
-                    width: 10px;
-                    height: 10px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
-
-                rm-w-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.remove-widget(w.id); }
-                }
-            }
-        }
-
-        // Widget Content Body (Dispatched to Modular Widget Components)
-        Rectangle {
-            x: 0px;
-            y: 28px;
-            width: parent.width;
-            height: parent.height - 28px;
-
-            if w.widget_type == "clock" : ClockWidgetCard {
-                width: 100%;
-                height: 100%;
-                widget: w;
-                toggle-24h(id) => { root.widget-clock-toggle-24h(id); }
-                toggle-seconds(id) => { root.widget-clock-toggle-seconds(id); }
-                toggle-weekday(id) => { root.widget-clock-toggle-weekday(id); }
-                cycle-date-format(id) => { root.widget-clock-cycle-date-format(id); }
-            }
-
-            if w.widget_type == "image" : ImageWidgetCard {
-                width: 100%;
-                height: 100%;
-                widget: w;
-                pick-image(id, append) => { root.widget-image-pick(id, append); }
-                remove-current-image(id) => { root.widget-image-remove-current(id); }
-                step-image(id, delta) => { root.widget-image-step(id, delta); }
-                set-display-mode(id, mode) => { root.widget-image-set-mode(id, mode); }
-                toggle-slideshow(id) => { root.widget-image-toggle-slideshow(id); }
-                cycle-slideshow-interval(id) => { root.widget-image-cycle-interval(id); }
-            }
-
-            if w.widget_type == "sticky_notes" : StickyNotesWidgetCard {
-                width: 100%;
-                height: 100%;
-                widget: w;
-                add-note(id) => { root.widget-sticky-add-note(id); }
-                delete-note(id, idx) => { root.widget-sticky-delete-note(id, idx); }
-                select-note(id, idx) => { root.widget-sticky-select-note(id, idx); }
-                update-note(id, title, content, save-now) => { root.widget-sticky-update-note(id, title, content, save-now); }
-                set-color(id, col) => { root.widget-sticky-set-color(id, col); }
-                set-format-mode(id, mode) => { root.widget-sticky-set-format-mode(id, mode); }
-                add-checklist-item(id, text) => { root.widget-sticky-add-check(id, text); }
-                toggle-checklist-item(id, cid) => { root.widget-sticky-toggle-check(id, cid); }
-                delete-checklist-item(id, cid) => { root.widget-sticky-delete-check(id, cid); }
-            }
-
-            if w.widget_type == "todo_list" : TodoListWidgetCard {
-                width: 100%;
-                height: 100%;
-                widget: w;
-                add-task(id, title, prio, due) => { root.widget-todo-add-task(id, title, prio, due); }
-                toggle-task(id, tid) => { root.widget-todo-toggle-task(id, tid); }
-                edit-task(id, tid, title) => { root.widget-todo-edit-task(id, tid, title); }
-                delete-task(id, tid) => { root.widget-todo-delete-task(id, tid); }
-                reorder-task(id, tid, dir) => { root.widget-todo-reorder-task(id, tid, dir); }
-                cycle-task-priority(id, tid) => { root.widget-todo-cycle-priority(id, tid); }
-                cycle-task-due-date(id, tid) => { root.widget-todo-cycle-due-date(id, tid); }
-                clear-completed(id) => { root.widget-todo-clear-completed(id); }
-            }
-        }
-
-        // Bottom-Right Resize Handle
-        Rectangle {
-            x: parent.width - 20px;
-            y: parent.height - 20px;
-            width: 20px;
-            height: 20px;
-            border-radius: 6px;
-            background: resize-touch.has-hover ? #ffffff28 : transparent;
-
-            // Diagonal resize grip indicator lines
-            Rectangle {
-                x: 10px;
-                y: 14px;
-                width: 6px;
-                height: 1.5px;
-                background: #ffffff88;
-            }
-            Rectangle {
-                x: 14px;
-                y: 10px;
-                width: 1.5px;
-                height: 6px;
-                background: #ffffff88;
-            }
-
-            resize-touch := TouchArea {
-                mouse-cursor: nwse-resize;
-                pointer-event(event) => {
-                    if (event.button == PointerEventButton.left) {
-                        if (event.kind == PointerEventKind.down) {
-                            root.active-drag-widget-id = w.id;
-                            root.active-drag-widget-index = widx;
-                            root.widget-orig-x = w.x;
-                            root.widget-orig-y = w.y;
-                            root.widget-orig-w = w.w;
-                            root.widget-orig-h = w.h;
-                            root.widget-preview-x = w.x;
-                            root.widget-preview-y = w.y;
-                            root.widget-preview-w = w.w;
-                            root.widget-preview-h = w.h;
-                            root.widget-drag-start-mouse-x = self.mouse-x;
-                            root.widget-drag-start-mouse-y = self.mouse-y;
-                            root.is-widget-resizing = true;
-                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
-                            if (root.is-widget-resizing) {
-                                root.is-widget-resizing = false;
-                                let final-w = Math.round(root.widget-preview-w / 1px);
-                                let final-h = Math.round(root.widget-preview-h / 1px);
-                                let scr-w = Math.round(root.width / 1px);
-                                let scr-h = Math.round(root.height / 1px);
-                                root.resize-widget(w.id, final-w, final-h, scr-w, scr-h);
-                                root.active-drag-widget-id = "";
-                            }
-                        }
-                    }
-                }
-                moved => {
-                    if (root.is-widget-resizing && root.active-drag-widget-id == w.id) {
-                        let dx = self.mouse-x - root.widget-drag-start-mouse-x;
-                        let dy = self.mouse-y - root.widget-drag-start-mouse-y;
-                        root.widget-preview-w = Math.max(w.min_w, Math.min(w.max_w, root.widget-preview-w + dx));
-                        root.widget-preview-h = Math.max(w.min_h, Math.min(w.max_h, root.widget-preview-h + dy));
-                    }
-                }
-            }
         }
     }
 
@@ -3614,7 +3750,7 @@ export component LauncherWindow inherits Window {
                     VerticalLayout {
                         spacing: 2px;
                         Text {
-                            text: "Add Widget to " + root.active-workspace-name;
+                            text: "Add Widget";
                             color: #ffffff;
                             font-size: 20px;
                             font-weight: 700;
@@ -4425,41 +4561,25 @@ export component LauncherWindow inherits Window {
                                     root.modal-drag-outside = is-outside;
 
                                     if (is-outside) {
-                                        // Calculate home screen insertion slot and visual line
-                                        let pitch-x = root.cell-width + root.h-gap;
-                                        let pitch-y = root.cell-height + root.v-gap;
-                                        let raw-col = Math.floor((abs-x - root.grid-left + pitch-x / 2) / pitch-x);
-                                        let raw-row = Math.floor((abs-y - root.top-margin + pitch-y / 2) / pitch-y);
-                                        let col-clamped = Math.max(0, Math.min(root.columns - 1, raw-col));
-                                        let row-clamped = Math.max(0, raw-row);
-                                        let raw-cell-idx = row-clamped * root.columns + col-clamped;
-                                        let cell-idx = Math.min(Math.max(0, root.items.length - 1), raw-cell-idx);
-                                        let col = Math.mod(cell-idx, root.columns);
-                                        let row = Math.floor(cell-idx / root.columns);
-
-                                        let cell-x = root.grid-left + col * pitch-x;
-                                        let cell-y = root.top-margin + row * pitch-y;
-                                        let cell-center-x = cell-x + root.cell-width / 2;
-
-                                        if (abs-x < cell-center-x) {
-                                            root.modal-drag-target-home-index = cell-idx;
-                                            if (col == 0) {
-                                                root.drop-indicator-x = cell-x - 6px;
-                                            } else {
-                                                root.drop-indicator-x = cell-x - (root.h-gap / 2) - 2px;
-                                            }
+                                        // Calculate home screen insertion slot and visual line using unified grid
+                                        let preview = root.resolve-app-drag-preview(
+                                            Math.round(abs-x / 1px),
+                                            Math.round(abs-y / 1px),
+                                            -1,
+                                            0,
+                                            root.columns,
+                                            Math.round(root.width / 1px)
+                                        );
+                                        if (preview.valid) {
+                                            root.modal-drag-target-home-index = preview.drop_slot;
+                                            root.drop-indicator-x = preview.drop_indicator_x;
+                                            root.drop-indicator-y = preview.drop_indicator_y;
+                                            root.drop-indicator-h = preview.drop_indicator_h;
+                                            root.drop-indicator-visible = preview.drop_indicator_visible;
                                         } else {
-                                            root.modal-drag-target-home-index = cell-idx + 1;
-                                            if (col == root.columns - 1) {
-                                                root.drop-indicator-x = cell-x + root.cell-width + 2px;
-                                            } else {
-                                                root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
-                                            }
+                                            root.modal-drag-target-home-index = -1;
+                                            root.drop-indicator-visible = false;
                                         }
-                                        let line-h = 60px;
-                                        root.drop-indicator-y = cell-y + (root.icon-size - line-h) / 2 - 4px;
-                                        root.drop-indicator-h = line-h;
-                                        root.drop-indicator-visible = true;
                                         root.modal-drag-target-modal-index = -1;
                                     } else {
                                         // Reorder within group modal

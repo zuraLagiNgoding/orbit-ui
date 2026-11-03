@@ -1,4 +1,5 @@
 //! Modular Native Desktop Widget System.
+#![allow(dead_code)]
 //!
 //! Provides:
 //! - Widget Registry for the 4 MVP widgets: Image, Sticky Notes, Clock & Date, To-do List.
@@ -35,6 +36,17 @@ pub const WIDGET_MIN_MARGIN_X: i32 = 48;
 pub const WIDGET_MIN_MARGIN_TOP: i32 = 72;
 pub const WIDGET_MIN_MARGIN_BOTTOM: i32 = 64;
 const MAX_WIDGET_IMAGE_PX: i32 = 720;
+
+// Unified Home Screen Grid metrics (shared between application icons and multi-cell widgets)
+pub const GRID_ICON_SIZE: i32 = 88;
+pub const GRID_CELL_WIDTH: i32 = 128;
+pub const GRID_CELL_HEIGHT: i32 = 122; // 88 + 10 + 24
+pub const GRID_H_GAP: i32 = 52;
+pub const GRID_V_GAP: i32 = 40;
+pub const GRID_SIDE_MARGIN: i32 = 96;
+pub const GRID_TOP_MARGIN: i32 = 80;
+pub const GRID_BOTTOM_MARGIN: i32 = 80;
+pub const DEFAULT_GRID_COLUMNS: i32 = 6;
 
 static WIDGET_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -111,6 +123,12 @@ pub struct WidgetCatalogEntry {
     pub type_id: &'static str,
     pub display_name: &'static str,
     pub description: &'static str,
+    pub default_col_span: i32,
+    pub default_row_span: i32,
+    pub min_col_span: i32,
+    pub min_row_span: i32,
+    pub max_col_span: i32,
+    pub max_row_span: i32,
     pub default_width: i32,
     pub default_height: i32,
     pub min_width: i32,
@@ -119,54 +137,80 @@ pub struct WidgetCatalogEntry {
     pub max_height: i32,
 }
 
+// Note: 1 col = 128px, 2 cols = 308px, 3 cols = 488px, 4 cols = 668px
+//       1 row = 122px, 2 rows = 284px, 3 rows = 446px, 4 rows = 608px
 pub const WIDGET_REGISTRY: &[WidgetCatalogEntry] = &[
     WidgetCatalogEntry {
         widget_type: WidgetType::Clock,
         type_id: "clock",
         display_name: "Clock & Date",
         description: "Local time, 12h/24h format, optional seconds, and customizable date.",
-        default_width: 288,
-        default_height: 168,
-        min_width: 216,
-        min_height: 144,
-        max_width: 528,
-        max_height: 336,
+        default_col_span: 2,
+        default_row_span: 1,
+        min_col_span: 1,
+        min_row_span: 1,
+        max_col_span: 4,
+        max_row_span: 3,
+        default_width: 308,
+        default_height: 122,
+        min_width: 128,
+        min_height: 122,
+        max_width: 668,
+        max_height: 446,
     },
     WidgetCatalogEntry {
         widget_type: WidgetType::StickyNotes,
         type_id: "sticky_notes",
         display_name: "Sticky Notes",
         description: "Multi-note pad with colors, bullet lists, checklists, and autosave.",
-        default_width: 312,
-        default_height: 288,
-        min_width: 240,
-        min_height: 216,
-        max_width: 600,
-        max_height: 552,
+        default_col_span: 2,
+        default_row_span: 2,
+        min_col_span: 1,
+        min_row_span: 1,
+        max_col_span: 4,
+        max_row_span: 4,
+        default_width: 308,
+        default_height: 284,
+        min_width: 128,
+        min_height: 122,
+        max_width: 668,
+        max_height: 608,
     },
     WidgetCatalogEntry {
         widget_type: WidgetType::TodoList,
         type_id: "todo_list",
         display_name: "To-do List",
         description: "Task manager with priorities, due dates, reordering, and completion.",
-        default_width: 336,
-        default_height: 312,
-        min_width: 264,
-        min_height: 240,
-        max_width: 600,
-        max_height: 576,
+        default_col_span: 2,
+        default_row_span: 2,
+        min_col_span: 1,
+        min_row_span: 1,
+        max_col_span: 4,
+        max_row_span: 4,
+        default_width: 308,
+        default_height: 284,
+        min_width: 128,
+        min_height: 122,
+        max_width: 668,
+        max_height: 608,
     },
     WidgetCatalogEntry {
         widget_type: WidgetType::Image,
         type_id: "image",
         display_name: "Image",
         description: "Photo frame with Cover/Contain/Stretch modes and optional slideshow.",
-        default_width: 288,
-        default_height: 240,
-        min_width: 192,
-        min_height: 168,
-        max_width: 648,
-        max_height: 552,
+        default_col_span: 2,
+        default_row_span: 2,
+        min_col_span: 1,
+        min_row_span: 1,
+        max_col_span: 4,
+        max_row_span: 4,
+        default_width: 308,
+        default_height: 284,
+        min_width: 128,
+        min_height: 122,
+        max_width: 668,
+        max_height: 608,
     },
 ];
 
@@ -421,9 +465,21 @@ pub struct WidgetRecord {
     pub id: String,
     pub widget_type: WidgetType,
     pub workspace_id: String,
+    #[serde(default)]
+    pub grid_col: i32,
+    #[serde(default)]
+    pub grid_row: i32,
+    #[serde(default)]
+    pub col_span: i32,
+    #[serde(default)]
+    pub row_span: i32,
+    #[serde(default)]
     pub x: i32,
+    #[serde(default)]
     pub y: i32,
+    #[serde(default)]
     pub width: i32,
+    #[serde(default)]
     pub height: i32,
     #[serde(default = "default_true")]
     pub visible: bool,
@@ -438,17 +494,34 @@ pub struct WidgetRecord {
 }
 
 impl WidgetRecord {
-    pub fn new(widget_type: WidgetType, workspace_id: &str, x: i32, y: i32) -> Self {
+    pub fn new_at_grid(
+        widget_type: WidgetType,
+        workspace_id: &str,
+        grid_col: i32,
+        grid_row: i32,
+        col_span: i32,
+        row_span: i32,
+        screen_w: i32,
+        columns: i32,
+    ) -> Self {
         let entry = registry_entry(widget_type);
         let id = generate_widget_entity_id("widget", entry.type_id);
+        let (cs, rs) = clamp_widget_span(widget_type, col_span, row_span, columns);
+        let col = grid_col.clamp(0, (columns.max(1) - cs).max(0));
+        let row = grid_row.max(0);
+        let (x, y, width, height) = grid_cell_to_pixel_rect(col, row, cs, rs, screen_w, columns);
         let mut record = Self {
             id,
             widget_type,
             workspace_id: workspace_id.to_string(),
+            grid_col: col,
+            grid_row: row,
+            col_span: cs,
+            row_span: rs,
             x,
             y,
-            width: entry.default_width,
-            height: entry.default_height,
+            width,
+            height,
             visible: true,
             image_config: ImageWidgetConfig::default(),
             sticky_config: StickyNotesWidgetConfig::default(),
@@ -459,12 +532,64 @@ impl WidgetRecord {
         record
     }
 
+    pub fn new(widget_type: WidgetType, workspace_id: &str, x: i32, y: i32) -> Self {
+        let entry = registry_entry(widget_type);
+        let (col, row) = pixel_pos_to_grid_cell(x, y, 1920, DEFAULT_GRID_COLUMNS);
+        Self::new_at_grid(
+            widget_type,
+            workspace_id,
+            col,
+            row,
+            entry.default_col_span,
+            entry.default_row_span,
+            1920,
+            DEFAULT_GRID_COLUMNS,
+        )
+    }
+
     pub fn normalize(&mut self) {
-        let (w, h) = clamp_widget_size(self.widget_type, self.width, self.height);
-        self.width = w;
-        self.height = h;
-        self.x = snap_to_grid(self.x.max(WIDGET_MIN_MARGIN_X));
-        self.y = snap_to_grid(self.y.max(WIDGET_MIN_MARGIN_TOP));
+        self.normalize_for_grid(DEFAULT_GRID_COLUMNS, 1920);
+    }
+
+    pub fn normalize_for_grid(&mut self, columns: i32, screen_w: i32) {
+        let cols = columns.clamp(4, 8);
+        let entry = registry_entry(self.widget_type);
+
+        // Backward-compatible migration: if loaded from a config without col_span/row_span,
+        // derive grid cell coordinates and spans from legacy pixel x, y, width, height.
+        if self.col_span <= 0 || self.row_span <= 0 {
+            if self.width > 0 && self.height > 0 {
+                let (cs, rs) = pixel_size_to_grid_span(self.widget_type, self.width, self.height, cols);
+                let (c, r) = pixel_pos_to_grid_cell(self.x, self.y, screen_w, cols);
+                self.col_span = cs;
+                self.row_span = rs;
+                self.grid_col = c;
+                self.grid_row = r;
+            } else {
+                self.col_span = entry.default_col_span;
+                self.row_span = entry.default_row_span;
+            }
+        }
+
+        let (cs, rs) = clamp_widget_span(self.widget_type, self.col_span, self.row_span, cols);
+        self.col_span = cs;
+        self.row_span = rs;
+        self.grid_col = self.grid_col.clamp(0, (cols - cs).max(0));
+        self.grid_row = self.grid_row.max(0);
+
+        let (px, py, pw, ph) = grid_cell_to_pixel_rect(
+            self.grid_col,
+            self.grid_row,
+            self.col_span,
+            self.row_span,
+            screen_w,
+            cols,
+        );
+        self.x = px;
+        self.y = py;
+        self.width = pw;
+        self.height = ph;
+
         self.image_config.normalize();
         self.sticky_config.normalize();
         self.clock_config.normalize();
@@ -473,8 +598,236 @@ impl WidgetRecord {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Layout Grid Snapping, Bounds Clamping & Overlap Prevention
+// 3. Unified Home Screen Grid Layout, Snapping & Overlap Prevention
 // ---------------------------------------------------------------------------
+
+pub fn compute_grid_columns(screen_w: i32) -> i32 {
+    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP; // 180
+    let raw = (screen_w.max(800) - 2 * GRID_SIDE_MARGIN + GRID_H_GAP) / pitch_x;
+    raw.clamp(4, 8)
+}
+
+pub fn compute_grid_left(screen_w: i32, columns: i32) -> i32 {
+    let cols = columns.clamp(4, 8);
+    let grid_width = cols * GRID_CELL_WIDTH + (cols - 1) * GRID_H_GAP;
+    ((screen_w.max(grid_width) - grid_width) / 2).max(0)
+}
+
+pub fn grid_span_to_pixel_size(col_span: i32, row_span: i32) -> (i32, i32) {
+    let cs = col_span.max(1);
+    let rs = row_span.max(1);
+    let w = cs * GRID_CELL_WIDTH + (cs - 1) * GRID_H_GAP;
+    let h = rs * GRID_CELL_HEIGHT + (rs - 1) * GRID_V_GAP;
+    (w, h)
+}
+
+pub fn grid_cell_to_pixel_rect(
+    col: i32,
+    row: i32,
+    col_span: i32,
+    row_span: i32,
+    screen_w: i32,
+    columns: i32,
+) -> (i32, i32, i32, i32) {
+    let cols = columns.clamp(4, 8);
+    let grid_left = compute_grid_left(screen_w, cols);
+    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
+    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+    let x = grid_left + col.max(0) * pitch_x;
+    let y = GRID_TOP_MARGIN + row.max(0) * pitch_y;
+    let (w, h) = grid_span_to_pixel_size(col_span, row_span);
+    (x, y, w, h)
+}
+
+pub fn pixel_pos_to_grid_cell(x: i32, y: i32, screen_w: i32, columns: i32) -> (i32, i32) {
+    let cols = columns.clamp(4, 8);
+    let grid_left = compute_grid_left(screen_w, cols);
+    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
+    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+    let raw_col = ((x - grid_left) as f64 / pitch_x as f64).round() as i32;
+    let raw_row = ((y - GRID_TOP_MARGIN) as f64 / pitch_y as f64).round() as i32;
+    (raw_col.clamp(0, cols - 1), raw_row.max(0))
+}
+
+pub fn clamp_widget_span(
+    widget_type: WidgetType,
+    col_span: i32,
+    row_span: i32,
+    columns: i32,
+) -> (i32, i32) {
+    let entry = registry_entry(widget_type);
+    let cols = columns.clamp(4, 8);
+    let max_cs = entry.max_col_span.min(cols).max(entry.min_col_span);
+    let cs = col_span.clamp(entry.min_col_span, max_cs);
+    let rs = row_span.clamp(entry.min_row_span, entry.max_row_span);
+    (cs, rs)
+}
+
+pub fn pixel_size_to_grid_span(
+    widget_type: WidgetType,
+    width: i32,
+    height: i32,
+    columns: i32,
+) -> (i32, i32) {
+    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
+    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+    let raw_cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64).round() as i32;
+    let raw_rs = ((height + GRID_V_GAP) as f64 / pitch_y as f64).round() as i32;
+    clamp_widget_span(widget_type, raw_cs, raw_rs, columns)
+}
+
+pub fn cells_overlap(
+    a_col: i32,
+    a_row: i32,
+    a_cs: i32,
+    a_rs: i32,
+    b_col: i32,
+    b_row: i32,
+    b_cs: i32,
+    b_rs: i32,
+) -> bool {
+    a_col < b_col + b_cs && a_col + a_cs > b_col && a_row < b_row + b_rs && a_row + a_rs > b_row
+}
+
+pub fn widget_cells_overlap_any(
+    existing: &[WidgetRecord],
+    col: i32,
+    row: i32,
+    col_span: i32,
+    row_span: i32,
+    ignore_id: Option<&str>,
+) -> bool {
+    existing.iter().any(|other| {
+        if !other.visible || ignore_id == Some(other.id.as_str()) {
+            return false;
+        }
+        cells_overlap(
+            col,
+            row,
+            col_span,
+            row_span,
+            other.grid_col,
+            other.grid_row,
+            other.col_span,
+            other.row_span,
+        )
+    })
+}
+
+/// Resolves a valid, non-overlapping grid cell `(col, row)` for a widget of size `(col_span, row_span)`.
+pub fn resolve_widget_grid_placement(
+    existing: &[WidgetRecord],
+    desired_col: i32,
+    desired_row: i32,
+    col_span: i32,
+    row_span: i32,
+    columns: i32,
+    ignore_id: Option<&str>,
+) -> (i32, i32) {
+    let cols = columns.clamp(4, 8);
+    let cs = col_span.clamp(1, cols);
+    let rs = row_span.max(1);
+    let max_col = (cols - cs).max(0);
+    let c0 = desired_col.clamp(0, max_col);
+    let r0 = desired_row.max(0);
+
+    if !widget_cells_overlap_any(existing, c0, r0, cs, rs, ignore_id) {
+        return (c0, r0);
+    }
+
+    let mut best = (c0, r0);
+    let mut best_score = i64::MAX;
+
+    let max_search_row = existing
+        .iter()
+        .map(|w| w.grid_row + w.row_span)
+        .max()
+        .unwrap_or(0)
+        .max(r0)
+        + rs
+        + 6;
+
+    for r in 0..=max_search_row {
+        for c in 0..=max_col {
+            if !widget_cells_overlap_any(existing, c, r, cs, rs, ignore_id) {
+                let dc = (c - c0).abs() as i64;
+                let dr = (r - r0).abs() as i64;
+                let score = (dc * dc + dr * dr) * 1000 + (r as i64) * 10 + (c as i64);
+                if score < best_score {
+                    best_score = score;
+                    best = (c, r);
+                }
+            }
+        }
+    }
+
+    best
+}
+
+/// Computes the exact `(grid_col, grid_row)` for each of the `app_count` top-level application/group items,
+/// flowing sequentially into unoccupied `1x1` cells around all visible multi-cell widgets.
+pub fn compute_app_grid_positions(
+    app_count: usize,
+    widgets: &[WidgetRecord],
+    columns: i32,
+) -> Vec<(i32, i32)> {
+    let cols = columns.clamp(4, 8);
+    let mut positions = Vec::with_capacity(app_count);
+    let mut row = 0i32;
+    while positions.len() < app_count {
+        for col in 0..cols {
+            if positions.len() >= app_count {
+                break;
+            }
+            if !widget_cells_overlap_any(widgets, col, row, 1, 1, None) {
+                positions.push((col, row));
+            }
+        }
+        row += 1;
+    }
+    positions
+}
+
+/// Finds the first available `(grid_col, grid_row)` for a newly added widget of size `(col_span, row_span)`
+/// that does not overlap any existing widget OR any currently occupied application cell.
+pub fn find_initial_widget_grid_position(
+    existing: &[WidgetRecord],
+    app_count: usize,
+    col_span: i32,
+    row_span: i32,
+    columns: i32,
+) -> (i32, i32) {
+    let cols = columns.clamp(4, 8);
+    let cs = col_span.clamp(1, cols);
+    let rs = row_span.max(1);
+    let max_col = (cols - cs).max(0);
+    let app_positions = compute_app_grid_positions(app_count, existing, cols);
+
+    let max_search_row = existing
+        .iter()
+        .map(|w| w.grid_row + w.row_span)
+        .chain(app_positions.iter().map(|&(_, r)| r + 1))
+        .max()
+        .unwrap_or(0)
+        + rs
+        + 4;
+
+    for r in 0..=max_search_row {
+        for c in 0..=max_col {
+            if widget_cells_overlap_any(existing, c, r, cs, rs, None) {
+                continue;
+            }
+            let overlaps_app = app_positions
+                .iter()
+                .any(|&(ac, ar)| cells_overlap(c, r, cs, rs, ac, ar, 1, 1));
+            if !overlaps_app {
+                return (c, r);
+            }
+        }
+    }
+
+    resolve_widget_grid_placement(existing, 0, 0, cs, rs, cols, None)
+}
 
 pub fn snap_to_grid(val: i32) -> i32 {
     let half = WIDGET_GRID_SNAP / 2;
@@ -486,27 +839,25 @@ pub fn snap_to_grid(val: i32) -> i32 {
 }
 
 pub fn clamp_widget_size(widget_type: WidgetType, width: i32, height: i32) -> (i32, i32) {
-    let entry = registry_entry(widget_type);
-    let snapped_w = snap_to_grid(width).clamp(entry.min_width, entry.max_width);
-    let snapped_h = snap_to_grid(height).clamp(entry.min_height, entry.max_height);
-    (snapped_w, snapped_h)
+    let (cs, rs) = pixel_size_to_grid_span(widget_type, width, height, DEFAULT_GRID_COLUMNS);
+    grid_span_to_pixel_size(cs, rs)
 }
 
 pub fn clamp_widget_position(
     x: i32,
     y: i32,
     width: i32,
-    height: i32,
+    _height: i32,
     screen_w: i32,
-    screen_h: i32,
+    _screen_h: i32,
 ) -> (i32, i32) {
-    let safe_w = screen_w.max(width + WIDGET_MIN_MARGIN_X * 2);
-    let safe_h = screen_h.max(height + WIDGET_MIN_MARGIN_TOP + WIDGET_MIN_MARGIN_BOTTOM);
-    let max_x = (safe_w - WIDGET_MIN_MARGIN_X - width).max(WIDGET_MIN_MARGIN_X);
-    let max_y = (safe_h - WIDGET_MIN_MARGIN_BOTTOM - height).max(WIDGET_MIN_MARGIN_TOP);
-    let sx = snap_to_grid(x).clamp(WIDGET_MIN_MARGIN_X, max_x);
-    let sy = snap_to_grid(y).clamp(WIDGET_MIN_MARGIN_TOP, max_y);
-    (sx, sy)
+    let cols = compute_grid_columns(screen_w);
+    let (col, row) = pixel_pos_to_grid_cell(x, y, screen_w, cols);
+    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
+    let cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64).round() as i32;
+    let clamped_col = col.clamp(0, (cols - cs.max(1)).max(0));
+    let (px, py, _, _) = grid_cell_to_pixel_rect(clamped_col, row, cs.max(1), 1, screen_w, cols);
+    (px, py)
 }
 
 pub fn rects_overlap(
@@ -523,23 +874,7 @@ pub fn rects_overlap(
     ax < bx + bw + gap && ax + aw + gap > bx && ay < by + bh + gap && ay + ah + gap > by
 }
 
-fn overlaps_any(
-    existing: &[WidgetRecord],
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    ignore_id: Option<&str>,
-) -> bool {
-    existing.iter().any(|other| {
-        if !other.visible || ignore_id == Some(other.id.as_str()) {
-            return false;
-        }
-        rects_overlap(x, y, w, h, other.x, other.y, other.width, other.height, 12)
-    })
-}
-
-/// Resolves a valid, snapped, non-overlapping home screen position for a widget.
+/// Resolves a valid, grid-cell-aligned, non-overlapping home screen position for a widget from pixel coordinates.
 pub fn resolve_widget_placement(
     existing: &[WidgetRecord],
     desired_x: i32,
@@ -547,67 +882,51 @@ pub fn resolve_widget_placement(
     width: i32,
     height: i32,
     screen_w: i32,
-    screen_h: i32,
+    _screen_h: i32,
     ignore_id: Option<&str>,
 ) -> (i32, i32) {
-    let (cx, cy) = clamp_widget_position(desired_x, desired_y, width, height, screen_w, screen_h);
-    if !overlaps_any(existing, cx, cy, width, height, ignore_id) {
-        return (cx, cy);
-    }
-
-    // Search outward in 24px grid steps for the closest non-overlapping slot within screen bounds
-    let mut best_pos = (cx, cy);
-    let mut best_dist_sq = i64::MAX;
-
-    let safe_w = screen_w.max(800);
-    let safe_h = screen_h.max(600);
-    let max_x = (safe_w - WIDGET_MIN_MARGIN_X - width).max(WIDGET_MIN_MARGIN_X);
-    let max_y = (safe_h - WIDGET_MIN_MARGIN_BOTTOM - height).max(WIDGET_MIN_MARGIN_TOP);
-
-    let mut gy = WIDGET_MIN_MARGIN_TOP;
-    while gy <= max_y {
-        let mut gx = WIDGET_MIN_MARGIN_X;
-        while gx <= max_x {
-            if !overlaps_any(existing, gx, gy, width, height, ignore_id) {
-                let dx = (gx - cx) as i64;
-                let dy = (gy - cy) as i64;
-                let d2 = dx * dx + dy * dy;
-                if d2 < best_dist_sq {
-                    best_dist_sq = d2;
-                    best_pos = (gx, gy);
-                }
-            }
-            gx += WIDGET_GRID_SNAP;
-        }
-        gy += WIDGET_GRID_SNAP;
-    }
-
-    best_pos
+    let cols = compute_grid_columns(screen_w);
+    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
+    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+    let cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64)
+        .round()
+        .max(1.0) as i32;
+    let rs = ((height + GRID_V_GAP) as f64 / pitch_y as f64)
+        .round()
+        .max(1.0) as i32;
+    let (desired_col, desired_row) = pixel_pos_to_grid_cell(desired_x, desired_y, screen_w, cols);
+    let (col, row) = resolve_widget_grid_placement(
+        existing,
+        desired_col,
+        desired_row,
+        cs,
+        rs,
+        cols,
+        ignore_id,
+    );
+    let (px, py, _, _) = grid_cell_to_pixel_rect(col, row, cs, rs, screen_w, cols);
+    (px, py)
 }
 
-/// Finds a sensible initial home-screen position for a newly added widget (preferring top-right / right side
-/// so default left-aligned app icons aren't covered unless necessary).
 pub fn find_initial_widget_position(
     existing: &[WidgetRecord],
     width: i32,
     height: i32,
     screen_w: i32,
-    screen_h: i32,
+    _screen_h: i32,
 ) -> (i32, i32) {
-    let safe_w = screen_w.max(1024);
-    let safe_h = screen_h.max(720);
-    let preferred_x = snap_to_grid((safe_w - width - 96).max(WIDGET_MIN_MARGIN_X));
-    let preferred_y = snap_to_grid(96);
-    resolve_widget_placement(
-        existing,
-        preferred_x,
-        preferred_y,
-        width,
-        height,
-        safe_w,
-        safe_h,
-        None,
-    )
+    let cols = compute_grid_columns(screen_w);
+    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
+    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+    let cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64)
+        .round()
+        .max(1.0) as i32;
+    let rs = ((height + GRID_V_GAP) as f64 / pitch_y as f64)
+        .round()
+        .max(1.0) as i32;
+    let (col, row) = find_initial_widget_grid_position(existing, 0, cs, rs, cols);
+    let (px, py, _, _) = grid_cell_to_pixel_rect(col, row, cs, rs, screen_w, cols);
+    (px, py)
 }
 
 // ---------------------------------------------------------------------------
@@ -794,7 +1113,7 @@ pub fn widget_image_cache_key(path: &Path) -> Option<String> {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    Some(format!("wimg-{h:016x}.png"))
+    Some(format!("wimg2-{h:016x}.png"))
 }
 
 fn widget_image_cache_dir() -> Option<PathBuf> {
@@ -803,7 +1122,73 @@ fn widget_image_cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Loads, downsamples (to at most 720x720), and caches an image from `path`.
+/// Decodes a PNG file into straight-alpha 8-bit RGBA while strictly preserving
+/// transparent and semi-transparent alpha values across all PNG color types
+/// (RGBA, RGB, Palette + tRNS, Grayscale + Alpha, Grayscale, 16-bit, and sub-8-bit).
+pub fn decode_png_preserving_alpha(path: &Path) -> Option<IconData> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+
+    let pixel_count = (info.width as usize) * (info.height as usize);
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            if buf.len() < pixel_count * 4 {
+                return None;
+            }
+            buf
+        }
+        png::ColorType::Rgb => {
+            if buf.len() < pixel_count * 3 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for chunk in buf.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if buf.len() < pixel_count * 2 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for chunk in buf.chunks_exact(2) {
+                let g = chunk[0];
+                let a = chunk[1];
+                out.extend_from_slice(&[g, g, g, a]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            if buf.len() < pixel_count {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for &g in &buf[..pixel_count] {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+
+    Some(IconData {
+        width: info.width,
+        height: info.height,
+        rgba,
+    })
+}
+
+/// Loads, downsamples (to at most 720x720), and caches an image from `path`,
+/// preserving full alpha transparency.
 /// Returns `None` if the file does not exist or cannot be decoded.
 pub fn load_widget_image_data(path: &Path) -> Option<IconData> {
     if !path.exists() || !path.is_file() {
@@ -814,13 +1199,13 @@ pub fn load_widget_image_data(path: &Path) -> Option<IconData> {
     if let Some(cache_dir) = widget_image_cache_dir() {
         let cached_file = cache_dir.join(&cache_key);
         if cached_file.exists() {
-            if let Some(data) = crate::cache::read_png(&cached_file) {
+            if let Some(data) = decode_png_preserving_alpha(&cached_file) {
                 return Some(data);
             }
         }
     }
 
-    // 1. Try direct PNG decoding if `.png`
+    // 1. Try direct lossless-alpha PNG decoding if `.png` (or if file header is PNG)
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -828,7 +1213,7 @@ pub fn load_widget_image_data(path: &Path) -> Option<IconData> {
         .to_ascii_lowercase();
 
     let decoded = if ext == "png" {
-        crate::cache::read_png(&path.to_path_buf())
+        decode_png_preserving_alpha(path)
             .map(|d| downsample_rgba(d, MAX_WIDGET_IMAGE_PX as u32))
             .or_else(|| decode_via_shell_image_factory(path))
     } else if ext == "bmp" {
@@ -836,7 +1221,9 @@ pub fn load_widget_image_data(path: &Path) -> Option<IconData> {
             .map(|d| downsample_rgba(d, MAX_WIDGET_IMAGE_PX as u32))
             .or_else(|| decode_via_shell_image_factory(path))
     } else {
-        decode_via_shell_image_factory(path)
+        decode_png_preserving_alpha(path)
+            .map(|d| downsample_rgba(d, MAX_WIDGET_IMAGE_PX as u32))
+            .or_else(|| decode_via_shell_image_factory(path))
     }?;
 
     // Save downsampled RGBA to widget thumbnail cache on disk
@@ -896,6 +1283,19 @@ fn decode_bmp_file(path: &Path) -> Option<IconData> {
         return None;
     }
 
+    let mut has_any_alpha = false;
+    if bytes_per_pixel == 4 {
+        'outer: for row in 0..h {
+            let row_start = data_offset + row * row_stride;
+            for col in 0..w {
+                if bytes[row_start + col * 4 + 3] != 0 {
+                    has_any_alpha = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
     let mut rgba = vec![0u8; w * h * 4];
     for row in 0..h {
         let src_row = if top_down { row } else { h - 1 - row };
@@ -905,12 +1305,16 @@ fn decode_bmp_file(path: &Path) -> Option<IconData> {
             let b = bytes[p];
             let g = bytes[p + 1];
             let r = bytes[p + 2];
-            let a = if bytes_per_pixel == 4 { bytes[p + 3] } else { 255 };
+            let a = if bytes_per_pixel == 4 && has_any_alpha {
+                bytes[p + 3]
+            } else {
+                255
+            };
             let dst = (row * w + col) * 4;
             rgba[dst] = r;
             rgba[dst + 1] = g;
             rgba[dst + 2] = b;
-            rgba[dst + 3] = if a == 0 && bytes_per_pixel == 4 { 255 } else { a };
+            rgba[dst + 3] = a;
         }
     }
 
