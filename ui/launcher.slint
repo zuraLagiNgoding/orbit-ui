@@ -28,6 +28,13 @@ export struct GroupModalApp {
     full_bleed: bool,
 }
 
+export struct WorkspaceItem {
+    id: string,
+    name: string,
+    active: bool,
+    item_count: int,
+}
+
 // -------------------------------------------------------------
 // Component: PillButton (Pixel-perfect icon + text button)
 // -------------------------------------------------------------
@@ -296,6 +303,47 @@ component GroupTile inherits Rectangle {
 }
 
 // -------------------------------------------------------------
+// Component: WorkspaceAdjacentGrid
+// Lazily instantiated ONLY when an adjacent workspace enters the
+// visible viewport during horizontal scrolling or cross-workspace drag.
+// -------------------------------------------------------------
+component WorkspaceAdjacentGrid inherits Rectangle {
+    in property <[GridItem]> ws-items: [];
+    in property <int> columns: 6;
+    in property <length> grid-left: 96px;
+    in property <length> top-margin: 80px;
+    in property <length> cell-width: 128px;
+    in property <length> cell-height: 122px;
+    in property <length> h-gap: 52px;
+    in property <length> v-gap: 40px;
+    in property <length> icon-size: 88px;
+    in property <bool> edit-mode: false;
+
+    for adj-item[k] in root.ws-items: Rectangle {
+        x: root.grid-left + Math.mod(k, root.columns) * (root.cell-width + root.h-gap);
+        y: root.top-margin + Math.floor(k / root.columns) * (root.cell-height + root.v-gap);
+        width: root.cell-width;
+        height: root.cell-height;
+
+        if !adj-item.is-group : AppTile {
+            width: parent.width;
+            height: parent.height;
+            icon-size: root.icon-size;
+            item: adj-item;
+            edit-mode: root.edit-mode;
+        }
+
+        if adj-item.is-group : GroupTile {
+            width: parent.width;
+            height: parent.height;
+            icon-size: root.icon-size;
+            item: adj-item;
+            edit-mode: root.edit-mode;
+        }
+    }
+}
+
+// -------------------------------------------------------------
 // Component: ModalAppTile (application tile inside Group Modal)
 // -------------------------------------------------------------
 component ModalAppTile inherits Rectangle {
@@ -357,9 +405,36 @@ export component LauncherWindow inherits Window {
     background: transparent;
     default-font-family: "Segoe UI";
 
+    // Active workspace items & adjacent workspace virtualized models
     in property <[GridItem]> items: [];
+    in property <[GridItem]> prev-workspace-items: [];
+    in property <[GridItem]> next-workspace-items: [];
+
+    // Workspaces state
+    in property <[WorkspaceItem]> workspaces: [];
+    in property <int> active-workspace-index: 0;
+    in property <string> active-workspace-id: "ws-home";
+    in property <string> active-workspace-name: "Home";
+    in property <int> workspace-count: 1;
+    in-out property <bool> workspace-renaming: false;
+    in-out property <string> workspace-edit-name: "";
+    in-out property <bool> confirm-delete-workspace-open: false;
+    in-out property <string> delete-target-workspace-id: "";
+    in-out property <string> delete-target-workspace-name: "";
+
     in-out property <bool> edit-mode: false;
     in-out property <bool> navbar-hidden: false;
+
+    // Horizontal Workspace Navigation & Snap State
+    property <length> workspace-offset-x: 0px;
+    property <bool> ws-pan-pending: false;
+    property <bool> ws-pan-active: false;
+    property <length> ws-press-start-x: 0px;
+    property <length> ws-press-start-y: 0px;
+    property <int> ws-snap-target-dir: 0;
+    property <int> drag-workspace-delta: 0;
+    property <int> edge-drag-dir: 0;
+    property <bool> wheel-cooldown: false;
 
     // Group Modal state
     in property <bool> modal-open: false;
@@ -424,6 +499,13 @@ export component LauncherWindow inherits Window {
     callback open-app-context-menu(string);
     callback open-desktop-context-menu();
 
+    // Workspace callbacks
+    callback create-workspace();
+    callback switch-workspace(int);
+    callback rename-workspace(string, string);
+    callback delete-workspace(string);
+    callback move-app-to-workspace(string, int, int);
+
     // iPadOS-proportioned layout metrics
     property <length> icon-size: 88px;
     property <length> cell-width: 128px;
@@ -444,18 +526,29 @@ export component LauncherWindow inherits Window {
     key-handler := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                // 1. Cancel renaming if in rename mode
+                // 0. Cancel workspace deletion dialog if open
+                if (root.confirm-delete-workspace-open) {
+                    root.confirm-delete-workspace-open = false;
+                    return accept;
+                }
+                // 1. Cancel workspace renaming if in workspace rename mode
+                if (root.workspace-renaming) {
+                    root.workspace-edit-name = root.active-workspace-name;
+                    root.workspace-renaming = false;
+                    return accept;
+                }
+                // 2. Cancel group renaming if in group rename mode
                 if (root.modal-renaming) {
                     root.modal-edit-name = root.modal-group-name;
                     root.modal-renaming = false;
                     return accept;
                 }
-                // 2. Close modal if modal is open
+                // 3. Close modal if modal is open
                 if (root.modal-open) {
                     root.close-modal();
                     return accept;
                 }
-                // 3. Exit edit mode
+                // 4. Exit edit mode
                 if (root.edit-mode) {
                     root.edit-mode = false;
                     root.toggle-edit-mode();
@@ -466,16 +559,116 @@ export component LauncherWindow inherits Window {
         }
     }
 
+    // Smooth 60fps Workspace Transition & Snapping Timer (0% CPU when idle)
+    ws-snap-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            if (root.ws-snap-target-dir == 0) {
+                if (Math.abs(root.workspace-offset-x) < 1.5px) {
+                    root.workspace-offset-x = 0px;
+                    self.running = false;
+                } else {
+                    root.workspace-offset-x = root.workspace-offset-x * 0.68;
+                }
+            } else if (root.ws-snap-target-dir == 1) {
+                let target = -root.width;
+                let diff = target - root.workspace-offset-x;
+                if (Math.abs(diff) < 3px) {
+                    self.running = false;
+                    root.ws-snap-target-dir = 0;
+                    root.workspace-offset-x = 0px;
+                    root.switch-workspace(root.active-workspace-index + 1);
+                } else {
+                    root.workspace-offset-x += diff * 0.34;
+                }
+            } else if (root.ws-snap-target-dir == -1) {
+                let target = root.width;
+                let diff = target - root.workspace-offset-x;
+                if (Math.abs(diff) < 3px) {
+                    self.running = false;
+                    root.ws-snap-target-dir = 0;
+                    root.workspace-offset-x = 0px;
+                    root.switch-workspace(root.active-workspace-index - 1);
+                } else {
+                    root.workspace-offset-x += diff * 0.34;
+                }
+            } else if (root.ws-snap-target-dir == 2) {
+                let target = -root.width;
+                let diff = target - root.workspace-offset-x;
+                if (Math.abs(diff) < 3px) {
+                    root.workspace-offset-x = target;
+                    self.running = false;
+                } else {
+                    root.workspace-offset-x += diff * 0.34;
+                }
+            } else if (root.ws-snap-target-dir == -2) {
+                let target = root.width;
+                let diff = target - root.workspace-offset-x;
+                if (Math.abs(diff) < 3px) {
+                    root.workspace-offset-x = target;
+                    self.running = false;
+                } else {
+                    root.workspace-offset-x += diff * 0.34;
+                }
+            }
+        }
+    }
+
+    // Cross-Workspace Drag Edge Dwell Timer (460ms hold near screen edge)
+    edge-switch-timer := Timer {
+        interval: 460ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.is-dragging && root.edge-drag-dir != 0) {
+                let next-delta = root.drag-workspace-delta + root.edge-drag-dir;
+                let target-ws = root.active-workspace-index + next-delta;
+                if (target-ws >= 0 && target-ws < root.workspace-count && next-delta >= -1 && next-delta <= 1) {
+                    root.drag-workspace-delta = next-delta;
+                    if (next-delta == 1) {
+                        if (root.workspace-offset-x > -2px) {
+                            root.workspace-offset-x = -2px;
+                        }
+                        root.ws-snap-target-dir = 2;
+                        ws-snap-timer.running = true;
+                    } else if (next-delta == -1) {
+                        if (root.workspace-offset-x < 2px) {
+                            root.workspace-offset-x = 2px;
+                        }
+                        root.ws-snap-target-dir = -2;
+                        ws-snap-timer.running = true;
+                    } else {
+                        root.ws-snap-target-dir = 0;
+                        ws-snap-timer.running = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Scroll Wheel Navigation Cooldown Timer
+    wheel-cooldown-timer := Timer {
+        interval: 280ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.wheel-cooldown = false;
+        }
+    }
+
     // Main Grid Drag Activation Timer (380ms hold delay)
     drag-timer := Timer {
         interval: 380ms;
         running: false;
         triggered => {
             self.running = false;
-            if (root.drag-hold-pending && !root.is-scrolling && root.pending-index >= 0 && root.pending-index < root.items.length) {
+            if (root.drag-hold-pending && !root.is-scrolling && !root.ws-pan-active && root.pending-index >= 0 && root.pending-index < root.items.length) {
                 root.is-dragging = true;
                 root.drag-source-index = root.pending-index;
                 root.drag-hold-pending = false;
+                root.drag-workspace-delta = 0;
+                root.edge-drag-dir = 0;
             }
         }
     }
@@ -506,59 +699,209 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
-    // Main Scrollable Grid
+    // Main Scrollable & Horizontally Pageable Home Screen Grid
     // ---------------------------------------------------------
     flickable := Flickable {
         width: root.width;
         height: root.height;
         viewport-width: root.width;
         viewport-height: Math.max(self.height, root.top-margin + root.rows * root.cell-height + Math.max(0, root.rows - 1) * root.v-gap + root.bottom-margin);
+        interactive: !root.ws-pan-active && !root.is-dragging;
 
-        // Desktop Background Context Menu TouchArea
+        // Desktop Background Context Menu & Horizontal Workspace Drag Sensor
         background-touch := TouchArea {
             width: parent.viewport-width;
             height: parent.viewport-height;
 
             pointer-event(event) => {
-                if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
-                    if (!root.modal-open && !root.is-dragging && !root.drag-hold-pending) {
+                if (event.button == PointerEventButton.left) {
+                    if (event.kind == PointerEventKind.down) {
+                        if (root.workspace-renaming) {
+                            root.workspace-edit-name = root.active-workspace-name;
+                            root.workspace-renaming = false;
+                        }
+                        if (!root.modal-open && !root.confirm-delete-workspace-open && !root.is-dragging) {
+                            ws-snap-timer.running = false;
+                            root.ws-pan-pending = true;
+                            root.ws-pan-active = false;
+                            root.ws-press-start-x = self.mouse-x;
+                            root.ws-press-start-y = self.mouse-y;
+                        }
+                    } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        root.ws-pan-pending = false;
+                        if (root.ws-pan-active) {
+                            root.ws-pan-active = false;
+                            let threshold = Math.min(130px, root.width * 0.15);
+                            if (root.workspace-offset-x < -threshold && root.active-workspace-index < root.workspace-count - 1) {
+                                root.ws-snap-target-dir = 1;
+                                ws-snap-timer.running = true;
+                            } else if (root.workspace-offset-x > threshold && root.active-workspace-index > 0) {
+                                root.ws-snap-target-dir = -1;
+                                ws-snap-timer.running = true;
+                            } else {
+                                root.ws-snap-target-dir = 0;
+                                ws-snap-timer.running = true;
+                            }
+                        }
+                    }
+                } else if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
+                    if (!root.modal-open && !root.confirm-delete-workspace-open && !root.is-dragging && !root.drag-hold-pending && !root.ws-pan-active) {
                         root.open-desktop-context-menu();
                     }
                 }
             }
+
+            moved => {
+                if (root.ws-pan-pending) {
+                    let dx = self.mouse-x - root.ws-press-start-x;
+                    let dy = self.mouse-y - root.ws-press-start-y;
+                    if (Math.abs(dx) > 10px && Math.abs(dx) > Math.abs(dy)) {
+                        root.ws-pan-pending = false;
+                        root.ws-pan-active = true;
+                    } else if (Math.abs(dy) > 10px && Math.abs(dy) >= Math.abs(dx)) {
+                        root.ws-pan-pending = false;
+                    }
+                }
+                if (root.ws-pan-active) {
+                    let dx = self.mouse-x - root.ws-press-start-x;
+                    if ((dx > 0px && root.active-workspace-index <= 0) || (dx < 0px && root.active-workspace-index >= root.workspace-count - 1)) {
+                        root.workspace-offset-x = dx * 0.22;
+                    } else {
+                        root.workspace-offset-x = Math.max(-root.width, Math.min(root.width, dx));
+                    }
+                }
+            }
+
+            scroll-event(event) => {
+                if (!root.modal-open && !root.confirm-delete-workspace-open && !root.is-dragging && !root.ws-pan-active) {
+                    // 1. Horizontal touchpad / tilt-wheel gesture
+                    if (Math.abs(event.delta-x) > Math.abs(event.delta-y) && Math.abs(event.delta-x) > 10px) {
+                        if (!root.wheel-cooldown) {
+                            if (event.delta-x < 0px && root.active-workspace-index < root.workspace-count - 1) {
+                                root.wheel-cooldown = true;
+                                wheel-cooldown-timer.running = true;
+                                root.workspace-offset-x = -2px;
+                                root.ws-snap-target-dir = 1;
+                                ws-snap-timer.running = true;
+                                return accept;
+                            } else if (event.delta-x > 0px && root.active-workspace-index > 0) {
+                                root.wheel-cooldown = true;
+                                wheel-cooldown-timer.running = true;
+                                root.workspace-offset-x = 2px;
+                                root.ws-snap-target-dir = -1;
+                                ws-snap-timer.running = true;
+                                return accept;
+                            }
+                        }
+                        return accept;
+                    }
+                    // 2. Standard mouse wheel navigates horizontally when grid fits vertically without scrolling
+                    if (flickable.viewport-height <= flickable.height + 2px && Math.abs(event.delta-y) > 10px) {
+                        if (!root.wheel-cooldown) {
+                            if (event.delta-y < 0px && root.active-workspace-index < root.workspace-count - 1) {
+                                root.wheel-cooldown = true;
+                                wheel-cooldown-timer.running = true;
+                                root.workspace-offset-x = -2px;
+                                root.ws-snap-target-dir = 1;
+                                ws-snap-timer.running = true;
+                                return accept;
+                            } else if (event.delta-y > 0px && root.active-workspace-index > 0) {
+                                root.wheel-cooldown = true;
+                                wheel-cooldown-timer.running = true;
+                                root.workspace-offset-x = 2px;
+                                root.ws-snap-target-dir = -1;
+                                ws-snap-timer.running = true;
+                                return accept;
+                            }
+                        }
+                    }
+                }
+                reject
+            }
         }
 
+        // -----------------------------------------------------
+        // Virtualized Adjacent Workspace: Previous Page (Left)
+        // Instantiated ONLY when entering the visible viewport!
+        // -----------------------------------------------------
+        if (root.workspace-offset-x > 1px || root.drag-workspace-delta < 0) && root.active-workspace-index > 0 : WorkspaceAdjacentGrid {
+            x: root.workspace-offset-x - root.width;
+            y: 0px;
+            width: root.width;
+            height: parent.viewport-height;
+            ws-items: root.prev-workspace-items;
+            columns: root.columns;
+            grid-left: root.grid-left;
+            top-margin: root.top-margin;
+            cell-width: root.cell-width;
+            cell-height: root.cell-height;
+            h-gap: root.h-gap;
+            v-gap: root.v-gap;
+            icon-size: root.icon-size;
+            edit-mode: root.edit-mode;
+        }
+
+        // -----------------------------------------------------
+        // Virtualized Adjacent Workspace: Next Page (Right)
+        // Instantiated ONLY when entering the visible viewport!
+        // -----------------------------------------------------
+        if (root.workspace-offset-x < -1px || root.drag-workspace-delta > 0) && root.active-workspace-index < root.workspace-count - 1 : WorkspaceAdjacentGrid {
+            x: root.workspace-offset-x + root.width;
+            y: 0px;
+            width: root.width;
+            height: parent.viewport-height;
+            ws-items: root.next-workspace-items;
+            columns: root.columns;
+            grid-left: root.grid-left;
+            top-margin: root.top-margin;
+            cell-width: root.cell-width;
+            cell-height: root.cell-height;
+            h-gap: root.h-gap;
+            v-gap: root.v-gap;
+            icon-size: root.icon-size;
+            edit-mode: root.edit-mode;
+        }
+
+        // -----------------------------------------------------
+        // Active Workspace Application Grid
+        // -----------------------------------------------------
         for item[i] in root.items: Rectangle {
             x: root.grid-left + Math.mod(i, root.columns) * (root.cell-width + root.h-gap);
             y: root.top-margin + Math.floor(i / root.columns) * (root.cell-height + root.v-gap);
             width: root.cell-width;
             height: root.cell-height;
 
-            // 1. Tile presentation (App or Group)
-            if !item.is-group : AppTile {
+            // 1. Tile presentation (App or Group) - shifted by workspace-offset-x during horizontal transitions
+            if !item.is-group && root.workspace-offset-x > -root.width && root.workspace-offset-x < root.width : AppTile {
+                x: root.workspace-offset-x;
                 width: parent.width;
                 height: parent.height;
                 icon-size: root.icon-size;
                 item: item;
                 edit-mode: root.edit-mode;
                 is-drag-source: root.is-dragging && root.drag-source-index == i;
-                is-drag-hover: (root.is-dragging && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
-                is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
+                is-drag-hover: (root.is-dragging && root.drag-workspace-delta == 0 && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
+                is-group-target: root.is-dragging && root.drag-workspace-delta == 0 && root.drag-target-index == i && root.drag-onto-item;
                 launching: root.launching-index == i;
             }
 
-            if item.is-group : GroupTile {
+            if item.is-group && root.workspace-offset-x > -root.width && root.workspace-offset-x < root.width : GroupTile {
+                x: root.workspace-offset-x;
                 width: parent.width;
                 height: parent.height;
                 icon-size: root.icon-size;
                 item: item;
                 edit-mode: root.edit-mode;
                 is-drag-source: root.is-dragging && root.drag-source-index == i;
-                is-drag-hover: (root.is-dragging && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
-                is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
+                is-drag-hover: (root.is-dragging && root.drag-workspace-delta == 0 && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
+                is-group-target: root.is-dragging && root.drag-workspace-delta == 0 && root.drag-target-index == i && root.drag-onto-item;
             }
 
-            // 2. Drag & Drop / Click Sensor (Active in BOTH Normal Mode and Edit Mode)
+            // 2. Drag & Drop / Click / Horizontal Swipe Sensor
             cell-touch := TouchArea {
                 width: parent.width;
                 height: parent.height;
@@ -567,19 +910,53 @@ export component LauncherWindow inherits Window {
                 pointer-event(event) => {
                     if (event.button == PointerEventButton.left) {
                         if (event.kind == PointerEventKind.down) {
+                            if (root.workspace-renaming) {
+                                root.workspace-edit-name = root.active-workspace-name;
+                                root.workspace-renaming = false;
+                            }
+                            ws-snap-timer.running = false;
                             root.drag-hold-pending = true;
                             root.is-scrolling = false;
+                            root.ws-pan-active = false;
                             root.pending-index = i;
                             root.press-start-x = parent.x + self.mouse-x;
                             root.press-start-y = parent.y + self.mouse-y;
                             root.drag-x = root.press-start-x;
                             root.drag-y = root.press-start-y;
                             drag-timer.running = true;
-                        } else if (event.kind == PointerEventKind.up) {
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                             drag-timer.running = false;
-                            if (root.is-dragging) {
+                            edge-switch-timer.running = false;
+                            root.edge-drag-dir = 0;
+
+                            if (root.ws-pan-active) {
+                                root.ws-pan-active = false;
+                                root.is-scrolling = false;
+                                root.drag-hold-pending = false;
+                                let threshold = Math.min(130px, root.width * 0.15);
+                                if (root.workspace-offset-x < -threshold && root.active-workspace-index < root.workspace-count - 1) {
+                                    root.ws-snap-target-dir = 1;
+                                    ws-snap-timer.running = true;
+                                } else if (root.workspace-offset-x > threshold && root.active-workspace-index > 0) {
+                                    root.ws-snap-target-dir = -1;
+                                    ws-snap-timer.running = true;
+                                } else {
+                                    root.ws-snap-target-dir = 0;
+                                    ws-snap-timer.running = true;
+                                }
+                            } else if (root.is-dragging) {
                                 let src-idx = root.drag-source-index;
-                                if (root.drag-onto-item && root.drag-target-index >= 0 && root.drag-target-index < root.items.length) {
+                                if (root.drag-workspace-delta != 0 && src-idx >= 0 && src-idx < root.items.length) {
+                                    let src-item = root.items[src-idx];
+                                    let target-ws-idx = root.active-workspace-index + root.drag-workspace-delta;
+                                    let slot = Math.max(0, root.drop-slot);
+                                    root.drag-workspace-delta = 0;
+                                    root.workspace-offset-x = 0px;
+                                    ws-snap-timer.running = false;
+                                    if (!src-item.is-group && target-ws-idx >= 0 && target-ws-idx < root.workspace-count) {
+                                        root.move-app-to-workspace(src-item.id, target-ws-idx, slot);
+                                    }
+                                } else if (root.drag-onto-item && root.drag-target-index >= 0 && root.drag-target-index < root.items.length) {
                                     let tgt-idx = root.drag-target-index;
                                     let src-item = root.items[src-idx];
                                     let tgt-item = root.items[tgt-idx];
@@ -602,6 +979,7 @@ export component LauncherWindow inherits Window {
                                 root.drop-indicator-visible = false;
                                 root.drag-hold-pending = false;
                                 root.is-scrolling = false;
+                                root.drag-workspace-delta = 0;
                             } else if (root.is-scrolling) {
                                 root.is-scrolling = false;
                                 root.drag-hold-pending = false;
@@ -620,7 +998,11 @@ export component LauncherWindow inherits Window {
                             }
                         }
                     } else if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
-                        if (!root.is-dragging && !root.drag-hold-pending) {
+                        if (root.workspace-renaming) {
+                            root.workspace-edit-name = root.active-workspace-name;
+                            root.workspace-renaming = false;
+                        }
+                        if (!root.is-dragging && !root.drag-hold-pending && !root.ws-pan-active) {
                             if (!item.is-group) {
                                 root.open-app-context-menu(item.id);
                             }
@@ -633,19 +1015,27 @@ export component LauncherWindow inherits Window {
                     let cur-y = parent.y + self.mouse-y;
 
                     if (root.drag-hold-pending) {
-                        let dx = Math.abs(cur-x - root.press-start-x);
-                        let dy = Math.abs(cur-y - root.press-start-y);
+                        let signed-dx = cur-x - root.press-start-x;
+                        let signed-dy = cur-y - root.press-start-y;
+                        let dx = Math.abs(signed-dx);
+                        let dy = Math.abs(signed-dy);
                         if (root.edit-mode) {
-                            // In Edit Mode: movement > 8px engages drag immediately
+                            // In Edit Mode: movement > 8px engages app drag immediately
                             if (dx > 8px || dy > 8px) {
                                 drag-timer.running = false;
                                 root.drag-hold-pending = false;
                                 root.is-dragging = true;
                                 root.drag-source-index = root.pending-index;
+                                root.drag-workspace-delta = 0;
                             }
                         } else {
-                            // In Normal Mode: movement > 10px before hold delay indicates scrolling
-                            if (dx > 10px || dy > 10px) {
+                            // In Normal Mode: horizontal movement > 12px before hold delay engages workspace pan
+                            if (dx > 12px && dx > dy * 1.2) {
+                                drag-timer.running = false;
+                                root.drag-hold-pending = false;
+                                root.is-scrolling = true;
+                                root.ws-pan-active = true;
+                            } else if (dx > 10px || dy > 10px) {
                                 drag-timer.running = false;
                                 root.drag-hold-pending = false;
                                 root.is-scrolling = true;
@@ -653,11 +1043,39 @@ export component LauncherWindow inherits Window {
                         }
                     }
 
+                    if (root.ws-pan-active) {
+                        let dx = cur-x - root.press-start-x;
+                        if ((dx > 0px && root.active-workspace-index <= 0) || (dx < 0px && root.active-workspace-index >= root.workspace-count - 1)) {
+                            root.workspace-offset-x = dx * 0.22;
+                        } else {
+                            root.workspace-offset-x = Math.max(-root.width, Math.min(root.width, dx));
+                        }
+                    }
+
                     if (root.is-dragging) {
                         root.drag-x = cur-x;
                         root.drag-y = cur-y;
 
-                        // Calculate nearest grid cell
+                        // Check screen edges for cross-workspace application movement
+                        let src-item = root.items[root.drag-source-index];
+                        if (!src-item.is-group) {
+                            if (cur-x < 54px && (root.active-workspace-index + root.drag-workspace-delta) > 0 && root.drag-workspace-delta > -1) {
+                                if (root.edge-drag-dir != -1) {
+                                    root.edge-drag-dir = -1;
+                                    edge-switch-timer.running = true;
+                                }
+                            } else if (cur-x > root.width - 54px && (root.active-workspace-index + root.drag-workspace-delta) < (root.workspace-count - 1) && root.drag-workspace-delta < 1) {
+                                if (root.edge-drag-dir != 1) {
+                                    root.edge-drag-dir = 1;
+                                    edge-switch-timer.running = true;
+                                }
+                            } else {
+                                root.edge-drag-dir = 0;
+                                edge-switch-timer.running = false;
+                            }
+                        }
+
+                        // Calculate nearest grid cell in the currently targeted workspace
                         let pitch-x = root.cell-width + root.h-gap;
                         let pitch-y = root.cell-height + root.v-gap;
                         let raw-col = Math.floor((cur-x - root.grid-left + pitch-x / 2) / pitch-x);
@@ -665,67 +1083,125 @@ export component LauncherWindow inherits Window {
                         let col-clamped = Math.max(0, Math.min(root.columns - 1, raw-col));
                         let row-clamped = Math.max(0, raw-row);
                         let raw-cell-idx = row-clamped * root.columns + col-clamped;
-                        let cell-idx = Math.min(Math.max(0, root.items.length - 1), raw-cell-idx);
-                        let col = Math.mod(cell-idx, root.columns);
-                        let row = Math.floor(cell-idx / root.columns);
 
-                        let cell-x = root.grid-left + col * pitch-x;
-                        let cell-y = root.top-margin + row * pitch-y;
-                        let cell-center-x = cell-x + root.cell-width / 2;
-                        let cell-center-y = cell-y + root.icon-size / 2;
-                        let dist-x = Math.abs(cur-x - cell-center-x);
-                        let dist-y = Math.abs(cur-y - cell-center-y);
+                        let target-len = (root.drag-workspace-delta < 0)
+                            ? root.prev-workspace-items.length
+                            : ((root.drag-workspace-delta > 0) ? root.next-workspace-items.length : root.items.length);
 
-                        // Check grouping candidate (hovering near center of another item)
-                        let src-idx = root.drag-source-index;
-                        if (cell-idx >= 0 && cell-idx < root.items.length && cell-idx != src-idx && dist-x < 34px && dist-y < 34px) {
-                            let tgt-item = root.items[cell-idx];
-                            let src-item = root.items[src-idx];
-                            if (tgt-item.is-group || (!src-item.is-group && !tgt-item.is-group)) {
-                                root.drag-target-index = cell-idx;
-                                root.drag-onto-item = true;
-                                root.drop-indicator-visible = false;
+                        if (root.drag-workspace-delta != 0 && target-len == 0) {
+                            // Destination adjacent workspace is empty: show insertion line at slot 0
+                            root.drag-onto-item = false;
+                            root.drop-slot = 0;
+                            root.drop-indicator-x = root.grid-left - 6px;
+                            let line-h = 60px;
+                            root.drop-indicator-y = root.top-margin + (root.icon-size - line-h) / 2 - 4px;
+                            root.drop-indicator-h = line-h;
+                            root.drop-indicator-visible = true;
+                        } else {
+                            let cell-idx = Math.min(Math.max(0, target-len - 1), raw-cell-idx);
+                            let col = Math.mod(cell-idx, root.columns);
+                            let row = Math.floor(cell-idx / root.columns);
+
+                            let cell-x = root.grid-left + col * pitch-x;
+                            let cell-y = root.top-margin + row * pitch-y;
+                            let cell-center-x = cell-x + root.cell-width / 2;
+                            let cell-center-y = cell-y + root.icon-size / 2;
+                            let dist-x = Math.abs(cur-x - cell-center-x);
+                            let dist-y = Math.abs(cur-y - cell-center-y);
+
+                            // Check grouping candidate (only when on active workspace)
+                            let src-idx = root.drag-source-index;
+                            if (root.drag-workspace-delta == 0 && cell-idx >= 0 && cell-idx < root.items.length && cell-idx != src-idx && dist-x < 34px && dist-y < 34px) {
+                                let tgt-item = root.items[cell-idx];
+                                if (tgt-item.is-group || (!src-item.is-group && !tgt-item.is-group)) {
+                                    root.drag-target-index = cell-idx;
+                                    root.drag-onto-item = true;
+                                    root.drop-indicator-visible = false;
+                                } else {
+                                    root.drag-onto-item = false;
+                                }
                             } else {
                                 root.drag-onto-item = false;
                             }
-                        } else {
-                            root.drag-onto-item = false;
-                        }
 
-                        // If not grouping, display drop insertion line
-                        if (!root.drag-onto-item && cell-idx >= 0 && cell-idx < root.items.length) {
-                            root.drag-target-index = cell-idx;
-                            if (cur-x < cell-center-x) {
-                                // Before cell-idx
-                                root.drop-slot = cell-idx;
-                                if (col == 0) {
-                                    root.drop-indicator-x = cell-x - 6px;
+                            // If not grouping, display drop insertion line
+                            if (!root.drag-onto-item && cell-idx >= 0 && cell-idx < target-len) {
+                                root.drag-target-index = cell-idx;
+                                if (cur-x < cell-center-x) {
+                                    root.drop-slot = cell-idx;
+                                    if (col == 0) {
+                                        root.drop-indicator-x = cell-x - 6px;
+                                    } else {
+                                        root.drop-indicator-x = cell-x - (root.h-gap / 2) - 2px;
+                                    }
                                 } else {
-                                    root.drop-indicator-x = cell-x - (root.h-gap / 2) - 2px;
+                                    root.drop-slot = cell-idx + 1;
+                                    if (col == root.columns - 1) {
+                                        root.drop-indicator-x = cell-x + root.cell-width + 2px;
+                                    } else {
+                                        root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
+                                    }
                                 }
-                            } else {
-                                // After cell-idx
-                                root.drop-slot = cell-idx + 1;
-                                if (col == root.columns - 1) {
-                                    root.drop-indicator-x = cell-x + root.cell-width + 2px;
-                                } else {
-                                    root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
-                                }
+                                let line-h = 60px;
+                                root.drop-indicator-y = cell-y + (root.icon-size - line-h) / 2 - 4px;
+                                root.drop-indicator-h = line-h;
+                                root.drop-indicator-visible = true;
+                            } else if (!root.drag-onto-item) {
+                                root.drop-indicator-visible = false;
                             }
-                            let line-h = 60px;
-                            root.drop-indicator-y = cell-y + (root.icon-size - line-h) / 2 - 4px;
-                            root.drop-indicator-h = line-h;
-                            root.drop-indicator-visible = true;
-                        } else if (!root.drag-onto-item) {
-                            root.drop-indicator-visible = false;
                         }
                     }
+                }
+
+                scroll-event(event) => {
+                    if (!root.modal-open && !root.confirm-delete-workspace-open && !root.is-dragging && !root.ws-pan-active) {
+                        if (Math.abs(event.delta-x) > Math.abs(event.delta-y) && Math.abs(event.delta-x) > 10px) {
+                            if (!root.wheel-cooldown) {
+                                if (event.delta-x < 0px && root.active-workspace-index < root.workspace-count - 1) {
+                                    root.wheel-cooldown = true;
+                                    wheel-cooldown-timer.running = true;
+                                    root.workspace-offset-x = -2px;
+                                    root.ws-snap-target-dir = 1;
+                                    ws-snap-timer.running = true;
+                                    return accept;
+                                } else if (event.delta-x > 0px && root.active-workspace-index > 0) {
+                                    root.wheel-cooldown = true;
+                                    wheel-cooldown-timer.running = true;
+                                    root.workspace-offset-x = 2px;
+                                    root.ws-snap-target-dir = -1;
+                                    ws-snap-timer.running = true;
+                                    return accept;
+                                }
+                            }
+                            return accept;
+                        }
+                        if (flickable.viewport-height <= flickable.height + 2px && Math.abs(event.delta-y) > 10px) {
+                            if (!root.wheel-cooldown) {
+                                if (event.delta-y < 0px && root.active-workspace-index < root.workspace-count - 1) {
+                                    root.wheel-cooldown = true;
+                                    wheel-cooldown-timer.running = true;
+                                    root.workspace-offset-x = -2px;
+                                    root.ws-snap-target-dir = 1;
+                                    ws-snap-timer.running = true;
+                                    return accept;
+                                } else if (event.delta-y > 0px && root.active-workspace-index > 0) {
+                                    root.wheel-cooldown = true;
+                                    wheel-cooldown-timer.running = true;
+                                    root.workspace-offset-x = 2px;
+                                    root.ws-snap-target-dir = -1;
+                                    ws-snap-timer.running = true;
+                                    return accept;
+                                }
+                            }
+                        }
+                    }
+                    reject
                 }
             }
 
             // 3. REMOVAL BADGE (Rendered strictly ON TOP of the touch sensor!)
-            if root.edit-mode : Rectangle {
-                x: parent.width - 28px;
+            if root.edit-mode && root.drag-workspace-delta == 0 : Rectangle {
+                x: root.workspace-offset-x + parent.width - 28px;
                 y: 0px;
                 width: 26px;
                 height: 26px;
@@ -769,6 +1245,84 @@ export component LauncherWindow inherits Window {
         }
     }
 
+    // Subtle Edge Glow Indicators when dragging an app near left/right screen boundary
+    if root.is-dragging && root.edge-drag-dir == -1 : Rectangle {
+        x: 0px;
+        y: 80px;
+        width: 8px;
+        height: root.height - 160px;
+        border-radius: 4px;
+        background: #38bdf8aa;
+    }
+    if root.is-dragging && root.edge-drag-dir == 1 : Rectangle {
+        x: root.width - 8px;
+        y: 80px;
+        width: 8px;
+        height: root.height - 160px;
+        border-radius: 4px;
+        background: #38bdf8aa;
+    }
+
+    // ---------------------------------------------------------
+    // Bottom iPadOS-Style Workspace Indicator & Switcher Pill
+    // ---------------------------------------------------------
+    workspace-bar := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.height - 52px;
+        width: Math.max(96px, root.workspace-count * 88px + 20px);
+        height: 32px;
+        border-radius: 16px;
+        background: #1e222ecc;
+        border-width: 1px;
+        border-color: #ffffff24;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 6px;
+            alignment: center;
+
+            for ws[widx] in root.workspaces: Rectangle {
+                width: 80px;
+                height: 22px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 11px;
+                background: ws.active ? #38bdf8d8 : (ws-pill-touch.has-hover ? #ffffff2e : #ffffff14);
+                border-width: ws.active ? 1px : 0px;
+                border-color: #ffffff66;
+                animate background { duration: 150ms; }
+
+                Text {
+                    width: parent.width - 12px;
+                    x: 6px;
+                    y: (parent.height - self.height) / 2;
+                    text: ws.name;
+                    color: ws.active ? #ffffff : #cbd5e1;
+                    font-size: 11px;
+                    font-weight: ws.active ? 700 : 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                ws-pill-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        if (root.workspace-renaming) {
+                            root.workspace-edit-name = root.active-workspace-name;
+                            root.workspace-renaming = false;
+                        }
+                        if (widx != root.active-workspace-index) {
+                            ws-snap-timer.running = false;
+                            root.workspace-offset-x = 0px;
+                            root.switch-workspace(widx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------
     // Top Control Bar (Navbar centered horizontally and vertically)
     // ---------------------------------------------------------
@@ -776,7 +1330,7 @@ export component LauncherWindow inherits Window {
         x: (root.width - self.width) / 2;
         y: root.navbar-hidden ? -60px : 20px;
         opacity: root.navbar-hidden ? 0.0 : 1.0;
-        width: 390px;
+        width: root.workspace-renaming ? 730px : (root.workspace-count > 1 ? 690px : 658px);
         height: 44px;
         border-radius: 22px;
         background: #1e222edd;
@@ -786,11 +1340,192 @@ export component LauncherWindow inherits Window {
         animate y { duration: 220ms; easing: ease-out; }
         animate opacity { duration: 180ms; easing: ease-out; }
 
+        // Catch clicks on navbar background to cancel workspace rename if active
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => {
+                if (root.workspace-renaming) {
+                    root.workspace-edit-name = root.active-workspace-name;
+                    root.workspace-renaming = false;
+                }
+            }
+        }
+
         HorizontalLayout {
             y: (parent.height - 32px) / 2;
             height: 32px;
             alignment: center;
             spacing: 8px;
+
+            // Active Workspace Title / Inline Rename + Delete Workspace Controls
+            if !root.workspace-renaming : HorizontalLayout {
+                spacing: 4px;
+                alignment: center;
+
+                // Active Workspace Badge (click to rename inline)
+                Rectangle {
+                    height: 30px;
+                    width: 112px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 15px;
+                    background: ws-name-touch.has-hover ? #ffffff28 : #ffffff14;
+                    border-width: 1px;
+                    border-color: #ffffff24;
+                    animate background { duration: 120ms; }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        spacing: 5px;
+                        alignment: center;
+
+                        Text {
+                            text: root.active-workspace-name;
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Rectangle {
+                            width: 11px;
+                            height: 11px;
+                            y: (parent.height - self.height) / 2;
+                            Image {
+                                source: @image-url("../assets/icons/pencil.svg");
+                                width: 100%;
+                                height: 100%;
+                                image-fit: contain;
+                                opacity: 0.8;
+                            }
+                        }
+                    }
+
+                    ws-name-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.workspace-edit-name = root.active-workspace-name;
+                            root.workspace-renaming = true;
+                        }
+                    }
+                }
+
+                // Delete Workspace button (only available when > 1 workspace exists)
+                if root.workspace-count > 1 : Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 14px;
+                    background: ws-del-touch.has-hover ? #e0383888 : #ffffff14;
+                    border-width: 1px;
+                    border-color: ws-del-touch.has-hover ? #e03838cc : transparent;
+                    animate background { duration: 120ms; }
+
+                    Image {
+                        source: @image-url("../assets/icons/trash-2.svg");
+                        width: 13px;
+                        height: 13px;
+                        image-fit: contain;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    ws-del-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.delete-target-workspace-id = root.active-workspace-id;
+                            root.delete-target-workspace-name = root.active-workspace-name;
+                            root.confirm-delete-workspace-open = true;
+                        }
+                    }
+                }
+            }
+
+            // Inline Workspace Rename Field
+            if root.workspace-renaming : Rectangle {
+                height: 32px;
+                width: 176px;
+                y: (parent.height - self.height) / 2;
+                background: #0f172aee;
+                border-width: 2px;
+                border-color: #38bdf8;
+                border-radius: 8px;
+                clip: true;
+
+                // Absorb clicks inside the input box so they don't trigger outside-cancel
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 4px;
+                    spacing: 4px;
+                    alignment: center;
+
+                    ws-rename-input := TextInput {
+                        width: 134px;
+                        text <=> root.workspace-edit-name;
+                        color: #ffffff;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accepted => {
+                            let trimmed = root.workspace-edit-name;
+                            if (trimmed != "") {
+                                root.rename-workspace(root.active-workspace-id, trimmed);
+                            } else {
+                                root.workspace-edit-name = root.active-workspace-name;
+                            }
+                            root.workspace-renaming = false;
+                        }
+                    }
+
+                    // Minimal transparent Check button to confirm workspace rename
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: ws-confirm-touch.has-hover ? #ffffff22 : transparent;
+
+                        Image {
+                            source: @image-url("../assets/icons/check.svg");
+                            width: 13px;
+                            height: 13px;
+                            image-fit: contain;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        ws-confirm-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                let trimmed = root.workspace-edit-name;
+                                if (trimmed != "") {
+                                    root.rename-workspace(root.active-workspace-id, trimmed);
+                                } else {
+                                    root.workspace-edit-name = root.active-workspace-name;
+                                }
+                                root.workspace-renaming = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subtle vertical separator
+            Rectangle {
+                width: 1px;
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                background: #ffffff28;
+            }
 
             // Add App Button
             PillButton {
@@ -798,7 +1533,13 @@ export component LauncherWindow inherits Window {
                 text: "Add App";
                 icon-size: 14px;
                 btn-height: 32px;
-                clicked => { root.add-app-clicked(); }
+                clicked => {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
+                    root.add-app-clicked();
+                }
             }
 
             // New Group Button
@@ -807,7 +1548,30 @@ export component LauncherWindow inherits Window {
                 text: "New Group";
                 icon-size: 15px;
                 btn-height: 32px;
-                clicked => { root.add-app-to-group-clicked(""); }
+                clicked => {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
+                    root.add-app-to-group-clicked("");
+                }
+            }
+
+            // New Workspace Button
+            PillButton {
+                icon: @image-url("../assets/icons/layout-grid-plus.svg");
+                text: "New Workspace";
+                icon-size: 14px;
+                btn-height: 32px;
+                clicked => {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
+                    ws-snap-timer.running = false;
+                    root.workspace-offset-x = 0px;
+                    root.create-workspace();
+                }
             }
 
             // Edit / Done Button
@@ -818,6 +1582,10 @@ export component LauncherWindow inherits Window {
                 icon-size: 13px;
                 btn-height: 32px;
                 clicked => {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
                     root.edit-mode = !root.edit-mode;
                     root.toggle-edit-mode();
                 }
@@ -830,6 +1598,10 @@ export component LauncherWindow inherits Window {
                 icon-size: 13px;
                 btn-height: 32px;
                 clicked => {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
                     root.navbar-hidden = true;
                 }
             }
@@ -898,6 +1670,100 @@ export component LauncherWindow inherits Window {
     }
 
     // ---------------------------------------------------------
+    // Delete Workspace Confirmation Modal
+    // ---------------------------------------------------------
+    if root.confirm-delete-workspace-open : Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #00000055;
+
+        // Backdrop click dismisses confirmation
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => {
+                root.confirm-delete-workspace-open = false;
+            }
+        }
+
+        Rectangle {
+            width: 380px;
+            height: 176px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 24px;
+            background: #181b24f2;
+            border-width: 1.5px;
+            border-color: #ffffff38;
+
+            // Absorb clicks inside dialog box
+            TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            VerticalLayout {
+                padding-top: 22px;
+                padding-bottom: 20px;
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: "Delete Workspace?";
+                    color: #ffffff;
+                    font-size: 18px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "Remove \"" + root.delete-target-workspace-name + "\"? Applications will not be uninstalled from Windows.";
+                    color: #cbd5e1;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 12px;
+
+                    PillButton {
+                        has-icon: false;
+                        text: "Cancel";
+                        btn-height: 32px;
+                        h-padding: 18px;
+                        idle-bg: #ffffff1f;
+                        hover-bg: #ffffff38;
+                        clicked => {
+                            root.confirm-delete-workspace-open = false;
+                        }
+                    }
+
+                    PillButton {
+                        icon: @image-url("../assets/icons/trash-2.svg");
+                        text: "Delete Workspace";
+                        icon-size: 13px;
+                        btn-height: 32px;
+                        h-padding: 14px;
+                        idle-bg: #e03838dd;
+                        hover-bg: #f04848;
+                        clicked => {
+                            let target-id = root.delete-target-workspace-id;
+                            root.confirm-delete-workspace-open = false;
+                            ws-snap-timer.running = false;
+                            root.workspace-offset-x = 0px;
+                            root.delete-workspace(target-id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
     // Group Modal Overlay (Stable, Flicker-free Frosted Glass)
     // ---------------------------------------------------------
     if root.modal-open : Rectangle {
@@ -914,12 +1780,7 @@ export component LauncherWindow inherits Window {
                                   my >= modal-box.y && my <= modal-box.y + modal-box.height);
                 if (!inside-box && !root.is-modal-dragging) {
                     if (root.modal-renaming) {
-                        let trimmed = root.modal-edit-name;
-                        if (trimmed != "") {
-                            root.rename-active-group(trimmed);
-                        } else {
-                            root.modal-edit-name = root.modal-group-name;
-                        }
+                        root.modal-edit-name = root.modal-group-name;
                         root.modal-renaming = false;
                     } else {
                         root.close-modal();
@@ -942,18 +1803,13 @@ export component LauncherWindow inherits Window {
             border-width: 1.5px;
             border-color: #ffffff38;
 
-            // Absorb pointer clicks on empty space in modal-box
+            // Clicking outside rename input inside modal cancels rename without closing modal
             modal-absorb-touch := TouchArea {
                 width: 100%;
                 height: 100%;
                 clicked => {
                     if (root.modal-renaming) {
-                        let trimmed = root.modal-edit-name;
-                        if (trimmed != "") {
-                            root.rename-active-group(trimmed);
-                        } else {
-                            root.modal-edit-name = root.modal-group-name;
-                        }
+                        root.modal-edit-name = root.modal-group-name;
                         root.modal-renaming = false;
                     }
                 }
@@ -1028,6 +1884,11 @@ export component LauncherWindow inherits Window {
                                 border-color: #38bdf8;
                                 border-radius: 8px;
                                 clip: true;
+
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                }
 
                                 HorizontalLayout {
                                     padding-left: 10px;
@@ -1154,18 +2015,13 @@ export component LauncherWindow inherits Window {
                     property <int> m-rows: Math.ceil(root.modal-apps.length / self.modal-cols);
                     viewport-height: Math.max(self.height, self.m-rows * self.m-cell-h + 20px);
 
-                    // Absorb clicks on empty space in modal flickable
+                    // Clicking empty space in modal flickable cancels group rename
                     TouchArea {
                         width: parent.viewport-width;
                         height: parent.viewport-height;
                         clicked => {
                             if (root.modal-renaming) {
-                                let trimmed = root.modal-edit-name;
-                                if (trimmed != "") {
-                                    root.rename-active-group(trimmed);
-                                } else {
-                                    root.modal-edit-name = root.modal-group-name;
-                                }
+                                root.modal-edit-name = root.modal-group-name;
                                 root.modal-renaming = false;
                             }
                         }
@@ -1388,7 +2244,7 @@ export component LauncherWindow inherits Window {
         border-radius: 22px;
         background: #1c2230dd;
         border-width: 2px;
-        border-color: #3498dbee;
+        border-color: root.drag-workspace-delta != 0 ? #38bdf8ee : #3498dbee;
         clip: true;
 
         Image {

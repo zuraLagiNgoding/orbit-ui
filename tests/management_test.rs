@@ -1,12 +1,37 @@
-// Tests for Application Management, Grouping, Persistence, and Icon Extraction
+// Tests for Application Management, Grouping, Workspaces, Persistence, and Icon Extraction
+
+struct ConfigBackupGuard {
+    path: Option<std::path::PathBuf>,
+    original_bytes: Option<Vec<u8>>,
+}
+
+impl ConfigBackupGuard {
+    fn new() -> Self {
+        let path = grid_launcher::config::config_path();
+        let original_bytes = path.as_ref().and_then(|p| std::fs::read(p).ok());
+        Self { path, original_bytes }
+    }
+}
+
+impl Drop for ConfigBackupGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            if let Some(ref bytes) = self.original_bytes {
+                let _ = std::fs::write(path, bytes);
+            }
+        }
+    }
+}
 
 #[test]
 fn test_config_crud() {
+    let _guard = ConfigBackupGuard::new();
     let mut cfg = grid_launcher::config::LauncherConfig {
         version: 2,
         apps: Vec::new(),
         groups: Vec::new(),
         order: Vec::new(),
+        ..Default::default()
     };
 
     // 1. Add app
@@ -75,11 +100,13 @@ fn test_config_crud() {
 
 #[test]
 fn test_reorder_and_group_apps() {
+    let _guard = ConfigBackupGuard::new();
     let mut cfg = grid_launcher::config::LauncherConfig {
         version: 2,
         apps: Vec::new(),
         groups: Vec::new(),
         order: Vec::new(),
+        ..Default::default()
     };
 
     let app_a = grid_launcher::config::AppRecord {
@@ -145,7 +172,130 @@ fn test_reorder_and_group_apps() {
 }
 
 #[test]
+fn test_workspaces_management_and_persistence() {
+    let _guard = ConfigBackupGuard::new();
+
+    // 1. Start with a legacy v2 config and test migration to v3 Workspaces
+    let legacy_json = r#"{
+        "version": 2,
+        "apps": [
+            {
+                "id": "app-1",
+                "name": "Notepad",
+                "target": "C:\\Windows\\notepad.exe",
+                "arguments": "",
+                "working_dir": "",
+                "icon_file": null,
+                "full_bleed": false,
+                "group_id": null
+            },
+            {
+                "id": "app-2",
+                "name": "Regedit",
+                "target": "C:\\Windows\\regedit.exe",
+                "arguments": "",
+                "working_dir": "",
+                "icon_file": null,
+                "full_bleed": false,
+                "group_id": null
+            }
+        ],
+        "groups": [],
+        "order": ["app:app-1", "app:app-2"]
+    }"#;
+
+    let mut cfg: grid_launcher::config::LauncherConfig =
+        serde_json::from_str(legacy_json).expect("legacy v2 json should deserialize");
+    cfg.post_deserialize();
+
+    assert_eq!(cfg.version, 3);
+    assert_eq!(cfg.workspaces.len(), 1);
+    assert_eq!(cfg.workspaces[0].name, "Home");
+    assert_eq!(cfg.active_workspace_index(), 0);
+    assert_eq!(cfg.apps.len(), 2);
+
+    let ws1_id = cfg.active_workspace_id.clone();
+
+    // 2. Create a second workspace -> immediately becomes active and starts empty
+    let ws2_id = cfg.create_workspace(None);
+    assert_ne!(ws1_id, ws2_id);
+    assert_eq!(cfg.workspaces.len(), 2);
+    assert_eq!(cfg.active_workspace_id, ws2_id);
+    assert_eq!(cfg.active_workspace_index(), 1);
+    assert_eq!(cfg.workspaces[1].name, "Workspace 2");
+    assert!(cfg.apps.is_empty());
+    assert!(cfg.order.is_empty());
+
+    // 3. Add an app to Workspace 2 and verify Workspace 1 is completely unaffected
+    let app3 = grid_launcher::config::AppRecord {
+        id: "app-3".to_string(),
+        name: "Explorer".to_string(),
+        target: "C:\\Windows\\explorer.exe".to_string(),
+        arguments: String::new(),
+        working_dir: String::new(),
+        icon_file: None,
+        full_bleed: false,
+        group_id: None,
+    };
+    assert!(cfg.add_app(app3));
+    assert_eq!(cfg.apps.len(), 1);
+    assert_eq!(cfg.workspaces[0].apps.len(), 2);
+    assert_eq!(cfg.workspaces[1].apps.len(), 1);
+
+    // 4. Rename Workspace 2 and reject empty/whitespace names
+    assert!(cfg.rename_workspace(&ws2_id, "Development"));
+    assert_eq!(cfg.workspaces[1].name, "Development");
+    assert!(!cfg.rename_workspace(&ws2_id, ""));
+    assert!(!cfg.rename_workspace(&ws2_id, "    "));
+    assert_eq!(cfg.workspaces[1].name, "Development");
+
+    // 5. Switch back to Workspace 1 and move app-2 from Workspace 1 to Workspace 2 at slot 0
+    assert!(cfg.switch_workspace_by_index(0));
+    assert_eq!(cfg.active_workspace_id, ws1_id);
+    assert_eq!(cfg.apps.len(), 2);
+
+    assert!(cfg.move_app_to_workspace("app-2", 1, 0));
+    // Active workspace automatically becomes destination Workspace 2
+    assert_eq!(cfg.active_workspace_id, ws2_id);
+    assert_eq!(cfg.workspaces[0].apps.len(), 1);
+    assert_eq!(cfg.workspaces[1].apps.len(), 2);
+    assert_eq!(cfg.order, vec!["app:app-2", "app:app-3"]);
+
+    // 6. Create a third workspace, then test persistence round-trip
+    let ws3_id = cfg.create_workspace(Some("Gaming"));
+    assert_eq!(cfg.workspaces.len(), 3);
+    assert_eq!(cfg.active_workspace_id, ws3_id);
+
+    let serialized = serde_json::to_string(&cfg).expect("serialize v3 config");
+    let mut restored: grid_launcher::config::LauncherConfig =
+        serde_json::from_str(&serialized).expect("deserialize v3 config");
+    restored.post_deserialize();
+
+    assert_eq!(restored.workspaces.len(), 3);
+    assert_eq!(restored.active_workspace_id, ws3_id);
+    assert_eq!(restored.workspaces[0].name, "Home");
+    assert_eq!(restored.workspaces[1].name, "Development");
+    assert_eq!(restored.workspaces[2].name, "Gaming");
+    assert_eq!(restored.workspaces[1].order, vec!["app:app-2", "app:app-3"]);
+
+    // 7. Delete active workspace (ws3) -> switches automatically to available workspace
+    assert!(restored.delete_workspace(&ws3_id));
+    assert_eq!(restored.workspaces.len(), 2);
+    assert_eq!(restored.active_workspace_id, ws2_id);
+
+    // 8. Delete inactive workspace (ws1) -> leaves ws2 as the sole workspace
+    assert!(restored.delete_workspace(&ws1_id));
+    assert_eq!(restored.workspaces.len(), 1);
+    assert_eq!(restored.active_workspace_id, ws2_id);
+
+    // 9. Prevent deleting the last remaining workspace (always maintain >= 1 workspace)
+    assert!(!restored.delete_workspace(&ws2_id));
+    assert_eq!(restored.workspaces.len(), 1);
+}
+
+#[test]
 fn test_add_from_path() {
+    let _guard = ConfigBackupGuard::new();
     let notepad = std::path::Path::new("C:\\Windows\\notepad.exe");
     if notepad.exists() {
         let rec = grid_launcher::apps::add_from_path(notepad, None).expect("failed to add notepad.exe");
@@ -162,9 +312,9 @@ fn test_add_from_path() {
     }
 }
 
-
 #[test]
 fn test_native_context_menus() {
+    let _guard = ConfigBackupGuard::new();
     let desktop = unsafe { windows::Win32::UI::Shell::SHGetDesktopFolder() };
     assert!(desktop.is_ok(), "SHGetDesktopFolder should succeed");
     let desktop_folder = desktop.unwrap();

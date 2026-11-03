@@ -8,8 +8,11 @@ mod context_menu;
 mod desktop;
 mod log;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use slint::winit_030::winit;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -19,44 +22,158 @@ use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
-use crate::config::{AppRecord, LauncherConfig};
+use config::{AppRecord, LauncherConfig, WorkspaceRecord};
 
 slint::include_modules!();
 
-const USAGE: &str = "grid-launcher [--no-autostart | --enable-autostart | --disable-autostart]";
+/// UI-thread cache for decoded icon `Image` handles and constructed workspace `ModelRc<GridItem>` models.
+///
+/// Ensures that:
+/// 1. Switching or revisiting workspaces never re-reads or re-decodes PNG files from disk.
+/// 2. Unmodified workspaces reuse their `ModelRc<GridItem>` in O(1) without rebuilding models.
+/// 3. Off-screen workspaces outside `[active - 1, active + 1]` are not bound to Slint UI properties.
+#[derive(Default)]
+struct UiModelCache {
+    icons: HashMap<String, Image>,
+    workspace_models: HashMap<String, (u64, ModelRc<GridItem>)>,
+    last_workspace_create: Option<Instant>,
+}
+
+fn workspace_layout_fingerprint(ws: &WorkspaceRecord) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ws.id.hash(&mut hasher);
+    ws.order.hash(&mut hasher);
+    for g in &ws.groups {
+        g.id.hash(&mut hasher);
+        g.name.hash(&mut hasher);
+    }
+    for a in &ws.apps {
+        a.id.hash(&mut hasher);
+        a.name.hash(&mut hasher);
+        a.icon_file.hash(&mut hasher);
+        a.full_bleed.hash(&mut hasher);
+        a.group_id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+impl UiModelCache {
+    fn get_or_load_icon(&mut self, icon_name: &Option<String>) -> Image {
+        let Some(name) = icon_name else {
+            return Image::default();
+        };
+        if let Some(img) = self.icons.get(name) {
+            return img.clone();
+        };
+        let img = load_icon_image_from_disk(name);
+        self.icons.insert(name.clone(), img.clone());
+        img
+    }
+
+    fn invalidate_workspace(&mut self, workspace_id: &str) {
+        self.workspace_models.remove(workspace_id);
+    }
+
+    fn get_or_build_workspace_model(&mut self, ws: &WorkspaceRecord) -> ModelRc<GridItem> {
+        let fp = workspace_layout_fingerprint(ws);
+        if let Some((cached_fp, existing)) = self.workspace_models.get(&ws.id) {
+            if *cached_fp == fp {
+                return existing.clone();
+            }
+        }
+        let mut grid_items = Vec::new();
+        for tag in &ws.order {
+            if let Some(aid) = tag.strip_prefix("app:") {
+                if let Some(app) = ws.apps.iter().find(|a| a.id == aid) {
+                    let icon = self.get_or_load_icon(&app.icon_file);
+                    grid_items.push(GridItem {
+                        id: app.id.clone().into(),
+                        name: app.name.clone().into(),
+                        is_group: false,
+                        icon,
+                        full_bleed: app.full_bleed,
+                        preview1: Image::default(),
+                        preview2: Image::default(),
+                        preview3: Image::default(),
+                        preview4: Image::default(),
+                        has_p1: false,
+                        has_p2: false,
+                        has_p3: false,
+                        has_p4: false,
+                        count: 0,
+                    });
+                }
+            } else if let Some(gid) = tag.strip_prefix("group:") {
+                if let Some(group) = ws.groups.iter().find(|g| g.id == gid) {
+                    let group_apps: Vec<&AppRecord> = ws
+                        .apps
+                        .iter()
+                        .filter(|a| a.group_id.as_deref() == Some(gid))
+                        .collect();
+                    let p1 = group_apps
+                        .first()
+                        .map(|a| self.get_or_load_icon(&a.icon_file))
+                        .unwrap_or_default();
+                    let p2 = group_apps
+                        .get(1)
+                        .map(|a| self.get_or_load_icon(&a.icon_file))
+                        .unwrap_or_default();
+                    let p3 = group_apps
+                        .get(2)
+                        .map(|a| self.get_or_load_icon(&a.icon_file))
+                        .unwrap_or_default();
+                    let p4 = group_apps
+                        .get(3)
+                        .map(|a| self.get_or_load_icon(&a.icon_file))
+                        .unwrap_or_default();
+
+                    grid_items.push(GridItem {
+                        id: group.id.clone().into(),
+                        name: group.name.clone().into(),
+                        is_group: true,
+                        icon: Image::default(),
+                        full_bleed: false,
+                        preview1: p1,
+                        preview2: p2,
+                        preview3: p3,
+                        preview4: p4,
+                        has_p1: !group_apps.is_empty(),
+                        has_p2: group_apps.len() > 1,
+                        has_p3: group_apps.len() > 2,
+                        has_p4: group_apps.len() > 3,
+                        count: group_apps.len() as i32,
+                    });
+                }
+            }
+        }
+        let model = ModelRc::from(Rc::new(VecModel::from(grid_items)));
+        self.workspace_models.insert(ws.id.clone(), (fp, model.clone()));
+        model
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let has = |flag: &str| args.iter().any(|a| a == flag);
-    if has("--help") || has("-h") {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    if has("--disable-autostart") {
-        autostart::disable()?;
-        log!("autostart: disabled");
-        return Ok(());
-    }
-    if has("--enable-autostart") {
-        autostart::enable()?;
-        log!("autostart: enabled");
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--uninstall") {
+        let _ = autostart::disable();
         return Ok(());
     }
 
-    // Single instance (autostart + manual launch must not stack windows).
-    let _instance = unsafe { CreateMutexW(None, true, w!("Local\\GridLauncher.Instance")) }?;
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        log!("another instance is already running");
-        return Ok(());
-    }
-
-    if !has("--no-autostart") {
-        match autostart::enable() {
-            Ok(()) => log!("autostart: registered"),
-            Err(e) => log!("autostart: failed to register: {e}"),
+    // Single-instance guard: exit silently if another instance is already running.
+    unsafe {
+        let _mutex = CreateMutexW(None, true, w!("Local\\GridLauncher_SingleInstance_v1"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            log!("already running, exiting");
+            return Ok(());
         }
+    }
+
+    // Register auto-start in HKCU\...\Run if not already pointing at this binary.
+    if !args.iter().any(|a| a == "--no-autostart") {
+        let _ = autostart::enable();
     }
 
     desktop::enable_dpi_awareness();
@@ -85,14 +202,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.window().set_position(slint::PhysicalPosition::new(area.left, area.top));
     ui.window().set_size(slint::PhysicalSize::new(width, height));
 
-    // Shared configuration state
+    // Shared configuration state and UI-thread model/icon cache
     let config_arc = Arc::new(Mutex::new(config::load()));
+    let ui_cache = Rc::new(RefCell::new(UiModelCache::default()));
     let hwnd_cell = Arc::new(Mutex::new(HWND(std::ptr::null_mut())));
 
-    // Initial population of main grid
+    // Initial population of active workspace and adjacent virtualized models
     {
         let cfg = config_arc.lock().unwrap();
-        refresh_grid_model(&ui, &cfg);
+        let mut cache = ui_cache.borrow_mut();
+        refresh_grid_model(&ui, &cfg, &mut cache);
     }
 
     // Native window integration once winit has created the HWND
@@ -137,7 +256,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if changed {
                     let cfg = cfg_clone.lock().unwrap();
-                    refresh_grid_model(&ui, &cfg);
+                    let mut cache = UiModelCache::default();
+                    refresh_grid_model(&ui, &cfg, &mut cache);
                 }
             });
         });
@@ -149,7 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_launch_app(move |app_id| {
             let id = app_id.to_string();
             let cfg = cfg_clone.lock().unwrap();
-            if let Some(app) = cfg.apps.iter().find(|a| a.id == id) {
+            if let Some(app) = cfg.find_app(&id) {
                 apps::launch_record(app);
             } else {
                 apps::launch(id);
@@ -161,12 +281,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_open_group(move |group_id| {
             let Some(ui) = weak.upgrade() else { return };
             let gid = group_id.to_string();
             let cfg = cfg_clone.lock().unwrap();
             if let Some(group) = cfg.groups.iter().find(|g| g.id == gid) {
-                refresh_group_modal(&ui, &cfg, group);
+                let mut cache = cache_clone.borrow_mut();
+                refresh_group_modal(&ui, &cfg, group, &mut cache);
                 ui.set_modal_open(true);
                 ui.set_modal_renaming(false);
             }
@@ -205,7 +327,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let Some(ui) = weak.upgrade() else { return };
                                 let mut cfg = cfg_clone.lock().unwrap();
                                 cfg.add_app(rec);
-                                refresh_grid_model(&ui, &cfg);
+                                let mut cache = UiModelCache::default();
+                                refresh_grid_model(&ui, &cfg, &mut cache);
                             });
                         }
                         Err(e) => log!("add_app: error: {e}"),
@@ -219,6 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         let hwnd_clone = hwnd_cell.clone();
         ui.on_add_app_to_group_clicked(move |target_gid| {
             let gid_str = target_gid.to_string();
@@ -234,7 +358,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let name = format!("Folder {count}");
                 let new_gid = cfg.create_group(&name);
                 log!("create_group: created '{name}' (id={new_gid})");
-                refresh_grid_model(&ui, &cfg);
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&cfg.active_workspace_id);
+                refresh_grid_model(&ui, &cfg, &mut cache);
             } else {
                 // "Add App" button inside an open group modal
                 std::thread::spawn(move || {
@@ -249,9 +375,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let Some(ui) = weak.upgrade() else { return };
                                     let mut cfg = cfg_clone.lock().unwrap();
                                     cfg.add_app(rec);
-                                    refresh_grid_model(&ui, &cfg);
+                                    let mut cache = UiModelCache::default();
+                                    refresh_grid_model(&ui, &cfg, &mut cache);
                                     if let Some(group) = cfg.groups.iter().find(|g| g.id == gid_str) {
-                                        refresh_group_modal(&ui, &cfg, group);
+                                        refresh_group_modal(&ui, &cfg, group, &mut cache);
                                     }
                                 });
                             }
@@ -267,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_remove_item(move |item_id| {
             let Some(ui) = weak.upgrade() else { return };
             let id = item_id.to_string();
@@ -278,7 +406,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log!("remove_item: removing app {id} from launcher");
                 cfg.remove_app(&id);
             }
-            refresh_grid_model(&ui, &cfg);
+            let mut cache = cache_clone.borrow_mut();
+            cache.invalidate_workspace(&cfg.active_workspace_id);
+            refresh_grid_model(&ui, &cfg, &mut cache);
         });
     }
 
@@ -286,15 +416,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_remove_app_from_group(move |app_id| {
             let Some(ui) = weak.upgrade() else { return };
             let aid = app_id.to_string();
             let mut cfg = cfg_clone.lock().unwrap();
             let gid = ui.get_modal_group_id().to_string();
             cfg.move_app_to_group(&aid, None);
-            refresh_grid_model(&ui, &cfg);
+            let mut cache = cache_clone.borrow_mut();
+            cache.invalidate_workspace(&cfg.active_workspace_id);
+            refresh_grid_model(&ui, &cfg, &mut cache);
             if let Some(group) = cfg.groups.iter().find(|g| g.id == gid) {
-                refresh_group_modal(&ui, &cfg, group);
+                refresh_group_modal(&ui, &cfg, group, &mut cache);
             }
         });
     }
@@ -303,13 +436,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_delete_active_group(move || {
             let Some(ui) = weak.upgrade() else { return };
             let gid = ui.get_modal_group_id().to_string();
             let mut cfg = cfg_clone.lock().unwrap();
             cfg.delete_group(&gid);
             ui.set_modal_open(false);
-            refresh_grid_model(&ui, &cfg);
+            let mut cache = cache_clone.borrow_mut();
+            cache.invalidate_workspace(&cfg.active_workspace_id);
+            refresh_grid_model(&ui, &cfg, &mut cache);
         });
     }
 
@@ -317,6 +453,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_rename_active_group(move |new_name| {
             let Some(ui) = weak.upgrade() else { return };
             let gid = ui.get_modal_group_id().to_string();
@@ -324,7 +461,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut cfg = cfg_clone.lock().unwrap();
             if cfg.rename_group(&gid, &name_str) {
                 ui.set_modal_group_name(name_str.trim().into());
-                refresh_grid_model(&ui, &cfg);
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&cfg.active_workspace_id);
+                refresh_grid_model(&ui, &cfg, &mut cache);
             }
         });
     }
@@ -333,12 +472,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_reorder_items(move |from_idx, to_idx| {
             let Some(ui) = weak.upgrade() else { return };
             let mut cfg = cfg_clone.lock().unwrap();
             if cfg.reorder_items(from_idx as usize, to_idx as usize) {
                 log!("drag_reorder: moved item from {} to {}", from_idx, to_idx);
-                refresh_grid_model(&ui, &cfg);
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&cfg.active_workspace_id);
+                refresh_grid_model(&ui, &cfg, &mut cache);
             }
         });
     }
@@ -347,6 +489,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_drop_app_on_group(move |app_id, group_id| {
             let Some(ui) = weak.upgrade() else { return };
             let mut cfg = cfg_clone.lock().unwrap();
@@ -354,7 +497,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let gid = group_id.to_string();
             log!("drag_group: moving app {aid} into existing group {gid}");
             cfg.move_app_to_group(&aid, Some(gid));
-            refresh_grid_model(&ui, &cfg);
+            let mut cache = cache_clone.borrow_mut();
+            cache.invalidate_workspace(&cfg.active_workspace_id);
+            refresh_grid_model(&ui, &cfg, &mut cache);
         });
     }
 
@@ -362,6 +507,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_drop_app_on_app(move |app1_id, app2_id| {
             let Some(ui) = weak.upgrade() else { return };
             let mut cfg = cfg_clone.lock().unwrap();
@@ -369,7 +515,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let a2 = app2_id.to_string();
             if let Some(gid) = cfg.group_two_apps(&a1, &a2) {
                 log!("drag_group: created new group {gid} from apps {a1} and {a2}");
-                refresh_grid_model(&ui, &cfg);
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&cfg.active_workspace_id);
+                refresh_grid_model(&ui, &cfg, &mut cache);
             }
         });
     }
@@ -378,6 +526,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_extract_app_from_group(move |app_id, target_slot| {
             let Some(ui) = weak.upgrade() else { return };
             let mut cfg = cfg_clone.lock().unwrap();
@@ -385,10 +534,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let slot = target_slot.max(0) as usize;
             log!("drag_extract: extracting app {aid} from group to home grid slot {slot}");
             if cfg.extract_app_from_group_to_index(&aid, slot) {
-                refresh_grid_model(&ui, &cfg);
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&cfg.active_workspace_id);
+                refresh_grid_model(&ui, &cfg, &mut cache);
                 let gid = ui.get_modal_group_id().to_string();
                 if let Some(group) = cfg.groups.iter().find(|g| g.id == gid) {
-                    refresh_group_modal(&ui, &cfg, group);
+                    refresh_group_modal(&ui, &cfg, group, &mut cache);
                 }
             }
         });
@@ -398,15 +549,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
         ui.on_reorder_apps_in_group(move |group_id, from_idx, to_idx| {
             let Some(ui) = weak.upgrade() else { return };
             let mut cfg = cfg_clone.lock().unwrap();
             let gid = group_id.to_string();
             if cfg.reorder_apps_in_group(&gid, from_idx as usize, to_idx as usize) {
                 log!("reorder_group_apps: group {gid} from {from_idx} to {to_idx}");
-                refresh_grid_model(&ui, &cfg);
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&cfg.active_workspace_id);
+                refresh_grid_model(&ui, &cfg, &mut cache);
                 if let Some(group) = cfg.groups.iter().find(|g| g.id == gid) {
-                    refresh_group_modal(&ui, &cfg, group);
+                    refresh_group_modal(&ui, &cfg, group, &mut cache);
                 }
             }
         });
@@ -431,7 +585,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let hwnd = *hwnd_clone.lock().unwrap();
             let aid = app_id.to_string();
             let cfg = cfg_clone.lock().unwrap();
-            if let Some(app) = cfg.apps.iter().find(|a| a.id == aid) {
+            if let Some(app) = cfg.find_app(&aid) {
                 let target_path = std::path::PathBuf::from(&app.target);
                 let args = if app.arguments.trim().is_empty() { None } else { Some(app.arguments.as_str()) };
                 let working_dir = if app.working_dir.trim().is_empty() { None } else { Some(app.working_dir.as_str()) };
@@ -455,79 +609,189 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // 18. Workspaces: Create New Workspace (with debounce against accidental double-clicks)
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_create_workspace(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cache = cache_clone.borrow_mut();
+            let now = Instant::now();
+            if let Some(last) = cache.last_workspace_create {
+                if now.duration_since(last) < Duration::from_millis(250) {
+                    log!("workspace: ignored rapid duplicate create-workspace click");
+                    return;
+                }
+            }
+            cache.last_workspace_create = Some(now);
+
+            let mut cfg = cfg_clone.lock().unwrap();
+            let new_id = cfg.create_workspace(None);
+            log!("workspace: created new workspace '{new_id}' (total={})", cfg.workspaces.len());
+            ui.set_modal_open(false);
+            ui.set_modal_renaming(false);
+            refresh_grid_model(&ui, &cfg, &mut cache);
+        });
+    }
+
+    // 19. Workspaces: Switch Active Workspace by Index
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_switch_workspace(move |target_idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            if target_idx < 0 {
+                return;
+            }
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.switch_workspace_by_index(target_idx as usize) {
+                log!("workspace: switched to index {target_idx} ('{}')", cfg.active_workspace_id);
+                ui.set_modal_open(false);
+                ui.set_modal_renaming(false);
+                let mut cache = cache_clone.borrow_mut();
+                refresh_grid_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // 20. Workspaces: Rename Workspace
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_rename_workspace(move |ws_id, new_name| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id_str = ws_id.to_string();
+            let name_str = new_name.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.rename_workspace(&id_str, &name_str) {
+                log!("workspace: renamed '{id_str}' to '{}'", name_str.trim());
+                let mut cache = cache_clone.borrow_mut();
+                refresh_grid_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // 21. Workspaces: Delete Workspace
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_delete_workspace(move |ws_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id_str = ws_id.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.delete_workspace(&id_str) {
+                log!("workspace: deleted '{id_str}', active is now '{}'", cfg.active_workspace_id);
+                ui.set_modal_open(false);
+                ui.set_modal_renaming(false);
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&id_str);
+                refresh_grid_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // 22. Workspaces: Move Application Across Workspaces via Drag-and-Drop
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_move_app_to_workspace(move |app_id, target_ws_idx, target_slot| {
+            let Some(ui) = weak.upgrade() else { return };
+            if target_ws_idx < 0 {
+                return;
+            }
+            let aid = app_id.to_string();
+            let dest_idx = target_ws_idx as usize;
+            let slot = target_slot.max(0) as usize;
+            let mut cfg = cfg_clone.lock().unwrap();
+            let prev_ws_id = cfg.active_workspace_id.clone();
+            if cfg.move_app_to_workspace(&aid, dest_idx, slot) {
+                let new_ws_id = cfg.active_workspace_id.clone();
+                log!("workspace: moved app '{aid}' from '{prev_ws_id}' to '{new_ws_id}' at slot {slot}");
+                let mut cache = cache_clone.borrow_mut();
+                cache.invalidate_workspace(&prev_ws_id);
+                cache.invalidate_workspace(&new_ws_id);
+                refresh_grid_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
     ui.run()?;
     Ok(())
 }
 
-fn load_icon_image(icon_name: &Option<String>) -> Image {
-    if let Some(name) = icon_name {
-        if let Some(icons_dir) = crate::cache::cache_dir().map(|d| d.join("icons")) {
-            let path = icons_dir.join(name);
-            if let Some(data) = crate::cache::read_png(&path) {
-                return Image::from_rgba8(
-                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&data.rgba, data.width, data.height)
-                );
-            }
+fn load_icon_image_from_disk(icon_name: &str) -> Image {
+    if let Some(icons_dir) = crate::cache::cache_dir().map(|d| d.join("icons")) {
+        let path = icons_dir.join(icon_name);
+        if let Some(data) = crate::cache::read_png(&path) {
+            return Image::from_rgba8(
+                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&data.rgba, data.width, data.height)
+            );
         }
     }
     Image::default()
 }
 
-fn refresh_grid_model(ui: &LauncherWindow, cfg: &LauncherConfig) {
-    let mut grid_items = Vec::new();
+fn refresh_grid_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut UiModelCache) {
+    let active_idx = cfg.active_workspace_index();
+    let ws_count = cfg.workspaces.len().max(1);
 
-    for tag in &cfg.order {
-        if let Some(aid) = tag.strip_prefix("app:") {
-            if let Some(app) = cfg.apps.iter().find(|a| a.id == aid) {
-                grid_items.push(GridItem {
-                    id: app.id.clone().into(),
-                    name: app.name.clone().into(),
-                    is_group: false,
-                    icon: load_icon_image(&app.icon_file),
-                    full_bleed: app.full_bleed,
-                    preview1: Image::default(),
-                    preview2: Image::default(),
-                    preview3: Image::default(),
-                    preview4: Image::default(),
-                    has_p1: false,
-                    has_p2: false,
-                    has_p3: false,
-                    has_p4: false,
-                    count: 0,
-                });
-            }
-        } else if let Some(gid) = tag.strip_prefix("group:") {
-            if let Some(group) = cfg.groups.iter().find(|g| g.id == gid) {
-                let group_apps: Vec<&AppRecord> = cfg.apps.iter().filter(|a| a.group_id.as_deref() == Some(gid)).collect();
-                let p1 = group_apps.get(0).map(|a| load_icon_image(&a.icon_file)).unwrap_or_default();
-                let p2 = group_apps.get(1).map(|a| load_icon_image(&a.icon_file)).unwrap_or_default();
-                let p3 = group_apps.get(2).map(|a| load_icon_image(&a.icon_file)).unwrap_or_default();
-                let p4 = group_apps.get(3).map(|a| load_icon_image(&a.icon_file)).unwrap_or_default();
+    // 1. Update Workspace Bar metadata
+    let ws_items: Vec<WorkspaceItem> = cfg
+        .workspaces
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| WorkspaceItem {
+            id: w.id.clone().into(),
+            name: w.name.clone().into(),
+            active: idx == active_idx,
+            item_count: w.order.len() as i32,
+        })
+        .collect();
+    ui.set_workspaces(ModelRc::from(Rc::new(VecModel::from(ws_items))));
+    ui.set_workspace_count(ws_count as i32);
+    ui.set_active_workspace_index(active_idx as i32);
 
-                grid_items.push(GridItem {
-                    id: group.id.clone().into(),
-                    name: group.name.clone().into(),
-                    is_group: true,
-                    icon: Image::default(),
-                    full_bleed: false,
-                    preview1: p1,
-                    preview2: p2,
-                    preview3: p3,
-                    preview4: p4,
-                    has_p1: group_apps.len() > 0,
-                    has_p2: group_apps.len() > 1,
-                    has_p3: group_apps.len() > 2,
-                    has_p4: group_apps.len() > 3,
-                    count: group_apps.len() as i32,
-                });
-            }
-        }
+    if let Some(active_ws) = cfg.workspaces.get(active_idx) {
+        ui.set_active_workspace_id(active_ws.id.clone().into());
+        ui.set_active_workspace_name(active_ws.name.clone().into());
+
+        // 2. Bind Active Workspace Model (reusing cached ModelRc<GridItem> when unchanged)
+        let active_model = cache.get_or_build_workspace_model(active_ws);
+        ui.set_items(active_model);
     }
 
-    ui.set_items(ModelRc::from(Rc::new(VecModel::from(grid_items))));
+    // 3. Bind Adjacent Neighbor Models for smooth transition entry
+    //    (Note: Slint only instantiates the neighbor component tree when workspace-offset-x != 0)
+    if active_idx > 0 {
+        if let Some(prev_ws) = cfg.workspaces.get(active_idx - 1) {
+            let prev_model = cache.get_or_build_workspace_model(prev_ws);
+            ui.set_prev_workspace_items(prev_model);
+        }
+    } else {
+        ui.set_prev_workspace_items(ModelRc::default());
+    }
+
+    if active_idx + 1 < cfg.workspaces.len() {
+        if let Some(next_ws) = cfg.workspaces.get(active_idx + 1) {
+            let next_model = cache.get_or_build_workspace_model(next_ws);
+            ui.set_next_workspace_items(next_model);
+        }
+    } else {
+        ui.set_next_workspace_items(ModelRc::default());
+    }
 }
 
-fn refresh_group_modal(ui: &LauncherWindow, cfg: &LauncherConfig, group: &config::GroupRecord) {
+fn refresh_group_modal(
+    ui: &LauncherWindow,
+    cfg: &LauncherConfig,
+    group: &config::GroupRecord,
+    cache: &mut UiModelCache,
+) {
     ui.set_modal_group_id(group.id.clone().into());
     ui.set_modal_group_name(group.name.clone().into());
 
@@ -536,7 +800,7 @@ fn refresh_group_modal(ui: &LauncherWindow, cfg: &LauncherConfig, group: &config
         .map(|a| GroupModalApp {
             id: a.id.clone().into(),
             name: a.name.clone().into(),
-            icon: load_icon_image(&a.icon_file),
+            icon: cache.get_or_load_icon(&a.icon_file),
             full_bleed: a.full_bleed,
         })
         .collect();
