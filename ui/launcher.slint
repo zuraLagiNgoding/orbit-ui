@@ -1,14 +1,12 @@
 // iPadOS-inspired transparent home screen launcher.
 //
-// Refined Interaction Model (Update 03):
-// - Direct Edit Mode toggle via restored top control bar Edit button.
-// - Full drag-and-drop organization active ONLY in Edit Mode (hold delay 380ms, 10px threshold).
-// - Home screen positional reordering across rows and columns.
-// - Grouping by dropping an app onto a group or another app.
-// - Extraction from group by dragging outside group modal onto home screen.
-// - Stable, flicker-free modal backdrop with rich frosted acrylic styling.
-// - Pixel-perfect button icon and text baseline optical alignment via PillButton.
-// - Edit mode removal badges (✕) that remove entries from metadata only.
+// Refined Interaction Model:
+// - Direct Edit Mode toggle via centered navbar Edit button.
+// - Full drag-and-drop organization (home screen reordering, grouping, modal drag-extraction).
+// - Remove item badges (✕) strictly layered on top with dedicated TouchAreas.
+// - Immediate drag activation upon 8px movement or 380ms hold in Edit Mode.
+// - Modal app extraction by dragging outside group modal container onto home grid.
+// - Centered navbar with aligned PillButtons.
 
 export struct GridItem {
     id: string,
@@ -96,16 +94,15 @@ component PillButton inherits Rectangle {
 component AppTile inherits Rectangle {
     in property <GridItem> item;
     in property <length> icon-size: 88px;
-    in property <bool> edit-mode: false;
     in property <bool> is-drag-source: false;
     in property <bool> is-drag-hover: false;
     in property <bool> is-group-target: false;
+    in property <bool> edit-mode: false;
 
     callback activated();
-    callback remove();
 
     property <bool> launching: false;
-    property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : (root.launching ? 0.90 : (touch.pressed ? 0.93 : (touch.has-hover ? 1.06 : 1.0))));
+    property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : (root.launching ? 0.90 : 1.0));
     animate scale { duration: 180ms; easing: ease-out-quad; }
 
     opacity: root.is-drag-source ? 0.35 : 1.0;
@@ -121,9 +118,9 @@ component AppTile inherits Rectangle {
         clip: true;
 
         // Subtle translucent frosted surface (NO solid white background)
-        background: root.item.full-bleed ? transparent : (root.is-group-target ? #3498db55 : (touch.has-hover ? #ffffff35 : #ffffff1c));
-        border-width: root.is-group-target ? 2px : (root.item.full-bleed ? (touch.has-hover ? 1.5px : 0px) : 1px);
-        border-color: root.is-group-target ? #3498dbee : (touch.has-hover ? #ffffff77 : #ffffff30);
+        background: root.item.full-bleed ? transparent : (root.is-group-target ? #3498db55 : #ffffff1c);
+        border-width: root.is-group-target ? 2px : (root.item.full-bleed ? 0px : 1px);
+        border-color: root.is-group-target ? #3498dbee : #ffffff30;
 
         Image {
             source: root.item.icon;
@@ -161,40 +158,13 @@ component AppTile inherits Rectangle {
         overflow: elide;
     }
 
-    touch := TouchArea {
+    // Normal click TouchArea (active only outside Edit Mode)
+    if !root.edit-mode : TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            if (!root.edit-mode) {
-                root.launching = true;
-                reset.running = true;
-                root.activated();
-            }
-        }
-    }
-
-    // Removal badge in Edit Mode
-    if root.edit-mode : Rectangle {
-        x: plate.x + plate.width - 14px;
-        y: plate.y - 6px;
-        width: 24px;
-        height: 24px;
-        border-radius: 12px;
-        background: #e03838ee;
-        border-width: 1.5px;
-        border-color: #ffffff;
-
-        Image {
-            source: @image-url("../assets/icons/x.svg");
-            width: 11px;
-            height: 11px;
-            image-fit: contain;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-        }
-
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.remove(); }
+            root.launching = true;
+            reset.running = true;
+            root.activated();
         }
     }
 
@@ -214,15 +184,14 @@ component AppTile inherits Rectangle {
 component GroupTile inherits Rectangle {
     in property <GridItem> item;
     in property <length> icon-size: 88px;
-    in property <bool> edit-mode: false;
     in property <bool> is-drag-source: false;
     in property <bool> is-drag-hover: false;
     in property <bool> is-group-target: false;
+    in property <bool> edit-mode: false;
 
     callback activated();
-    callback remove();
 
-    property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : (touch.pressed ? 0.94 : (touch.has-hover ? 1.05 : 1.0)));
+    property <float> scale: root.is-group-target ? 1.12 : (root.is-drag-hover ? 1.08 : 1.0);
     animate scale { duration: 180ms; easing: ease-out-quad; }
 
     opacity: root.is-drag-source ? 0.35 : 1.0;
@@ -237,9 +206,9 @@ component GroupTile inherits Rectangle {
         clip: true;
 
         // Rich translucent frosted folder surface
-        background: root.is-group-target ? #3498db66 : (touch.has-hover ? #ffffff3c : #ffffff24);
+        background: root.is-group-target ? #3498db66 : #ffffff24;
         border-width: root.is-group-target ? 2px : 1.2px;
-        border-color: root.is-group-target ? #3498dbee : (touch.has-hover ? #ffffff88 : #ffffff40);
+        border-color: root.is-group-target ? #3498dbee : #ffffff40;
 
         // 2x2 miniature icon preview
         mini-grid := Rectangle {
@@ -353,38 +322,11 @@ component GroupTile inherits Rectangle {
         overflow: elide;
     }
 
-    touch := TouchArea {
+    // Normal click TouchArea (active only outside Edit Mode)
+    if !root.edit-mode : TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            if (!root.edit-mode) {
-                root.activated();
-            }
-        }
-    }
-
-    // Removal / Ungroup badge in Edit Mode
-    if root.edit-mode : Rectangle {
-        x: plate.x + plate.width - 14px;
-        y: plate.y - 6px;
-        width: 24px;
-        height: 24px;
-        border-radius: 12px;
-        background: #e03838ee;
-        border-width: 1.5px;
-        border-color: #ffffff;
-
-        Image {
-            source: @image-url("../assets/icons/x.svg");
-            width: 11px;
-            height: 11px;
-            image-fit: contain;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-        }
-
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.remove(); }
+            root.activated();
         }
     }
 }
@@ -395,13 +337,13 @@ component GroupTile inherits Rectangle {
 component ModalAppTile inherits Rectangle {
     in property <GroupModalApp> app;
     in property <length> icon-size: 76px;
-    in property <bool> edit-mode: false;
     in property <bool> is-dragged: false;
+    in property <bool> edit-mode: false;
+
     callback activated();
-    callback remove();
 
     property <bool> launching: false;
-    property <float> scale: root.launching ? 0.90 : (touch.pressed ? 0.93 : (touch.has-hover ? 1.06 : 1.0));
+    property <float> scale: root.launching ? 0.90 : 1.0;
     animate scale { duration: 180ms; easing: ease-out-quad; }
 
     opacity: root.is-dragged ? 0.35 : 1.0;
@@ -414,9 +356,9 @@ component ModalAppTile inherits Rectangle {
         y: (root.icon-size - self.height) / 2;
         border-radius: self.width * 0.225;
         clip: true;
-        background: root.app.full-bleed ? transparent : (touch.has-hover ? #ffffff35 : #ffffff1e);
-        border-width: root.app.full-bleed ? (touch.has-hover ? 1.5px : 0px) : 1px;
-        border-color: touch.has-hover ? #ffffff77 : #ffffff30;
+        background: root.app.full-bleed ? transparent : #ffffff1e;
+        border-width: root.app.full-bleed ? 0px : 1px;
+        border-color: #ffffff30;
         opacity: root.launching ? 0.65 : 1.0;
         animate opacity { duration: 180ms; easing: ease-out-quad; }
 
@@ -443,40 +385,13 @@ component ModalAppTile inherits Rectangle {
         overflow: elide;
     }
 
-    touch := TouchArea {
+    // Normal click TouchArea inside modal (active outside Edit Mode)
+    if !root.edit-mode : TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            if (!root.edit-mode) {
-                root.launching = true;
-                reset.running = true;
-                root.activated();
-            }
-        }
-    }
-
-    // Ungroup badge in Edit Mode (extracts app back to home screen)
-    if root.edit-mode : Rectangle {
-        x: plate.x + plate.width - 12px;
-        y: plate.y - 4px;
-        width: 22px;
-        height: 22px;
-        border-radius: 11px;
-        background: #e74c3cee;
-        border-width: 1.5px;
-        border-color: #ffffff;
-
-        Image {
-            source: @image-url("../assets/icons/x.svg");
-            width: 10px;
-            height: 10px;
-            image-fit: contain;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-        }
-
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.remove(); }
+            root.launching = true;
+            reset.running = true;
+            root.activated();
         }
     }
 
@@ -517,8 +432,6 @@ export component LauncherWindow inherits Window {
     property <bool> drag-onto-item: false;
     property <length> drag-x: 0px;
     property <length> drag-y: 0px;
-
-    // Drag Activation Timer & Threshold (Main Grid)
     property <bool> drag-hold-pending: false;
     property <int> pending-index: -1;
     property <length> press-start-x: 0px;
@@ -588,7 +501,7 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // Main Grid Drag Activation Timer (380ms hold delay)
+    // Main Grid Drag Activation Timer (380ms hold delay fallback)
     drag-timer := Timer {
         interval: 380ms;
         running: false;
@@ -602,7 +515,7 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // Modal Drag Activation Timer (380ms hold delay)
+    // Modal Drag Activation Timer (380ms hold delay fallback)
     modal-drag-timer := Timer {
         interval: 380ms;
         running: false;
@@ -631,6 +544,7 @@ export component LauncherWindow inherits Window {
             width: root.cell-width;
             height: root.cell-height;
 
+            // 1. Tile presentation (App or Group)
             if !item.is-group : AppTile {
                 width: parent.width;
                 height: parent.height;
@@ -641,12 +555,7 @@ export component LauncherWindow inherits Window {
                 is-drag-hover: (root.is-dragging && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
                 is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
                 activated => {
-                    if (!root.edit-mode) {
-                        root.launch-app(item.id);
-                    }
-                }
-                remove => {
-                    root.remove-item(item.id);
+                    root.launch-app(item.id);
                 }
             }
 
@@ -660,16 +569,11 @@ export component LauncherWindow inherits Window {
                 is-drag-hover: (root.is-dragging && root.drag-target-index == i && !root.drag-onto-item) || (root.is-modal-dragging && root.modal-drag-outside && root.modal-drag-target-home-index == i);
                 is-group-target: root.is-dragging && root.drag-target-index == i && root.drag-onto-item;
                 activated => {
-                    if (!root.edit-mode) {
-                        root.open-group(item.id);
-                    }
-                }
-                remove => {
-                    root.remove-item(item.id);
+                    root.open-group(item.id);
                 }
             }
 
-            // Tile drag sensor for hold activation (enabled in Edit Mode)
+            // 2. Drag & Drop sensor (active only in Edit Mode)
             if root.edit-mode : TouchArea {
                 width: parent.width;
                 height: parent.height;
@@ -688,19 +592,17 @@ export component LauncherWindow inherits Window {
                             drag-timer.running = false;
                             root.drag-hold-pending = false;
                             if (root.is-dragging) {
-                                // Execute drop operation
-                                if (root.drag-target-index >= 0 && root.drag-target-index < root.items.length && root.drag-target-index != root.drag-source-index) {
-                                    let src-item = root.items[root.drag-source-index];
-                                    let tgt-item = root.items[root.drag-target-index];
+                                let src-idx = root.drag-source-index;
+                                let tgt-idx = root.drag-target-index;
+                                if (tgt-idx >= 0 && tgt-idx < root.items.length && tgt-idx != src-idx) {
+                                    let src-item = root.items[src-idx];
+                                    let tgt-item = root.items[tgt-idx];
                                     if (tgt-item.is-group && !src-item.is-group) {
-                                        // Move into existing group
                                         root.drop-app-on-group(src-item.id, tgt-item.id);
                                     } else if (!tgt-item.is-group && !src-item.is-group && root.drag-onto-item) {
-                                        // Merge two apps into a new group
                                         root.drop-app-on-app(src-item.id, tgt-item.id);
                                     } else {
-                                        // Reorder items
-                                        root.reorder-items(root.drag-source-index, root.drag-target-index);
+                                        root.reorder-items(src-idx, tgt-idx);
                                     }
                                 }
                                 root.is-dragging = false;
@@ -716,13 +618,15 @@ export component LauncherWindow inherits Window {
                     let cur-x = parent.x + self.mouse-x;
                     let cur-y = parent.y + self.mouse-y;
 
-                    // Movement threshold check (10px): cancel pending hold if user moves early
+                    // If user moves pointer while holding in Edit Mode: activate drag immediately!
                     if (root.drag-hold-pending) {
                         let dx = Math.abs(cur-x - root.press-start-x);
                         let dy = Math.abs(cur-y - root.press-start-y);
-                        if (dx > 10px || dy > 10px) {
+                        if (dx > 8px || dy > 8px) {
                             drag-timer.running = false;
                             root.drag-hold-pending = false;
+                            root.is-dragging = true;
+                            root.drag-source-index = root.pending-index;
                         }
                     }
 
@@ -730,20 +634,20 @@ export component LauncherWindow inherits Window {
                         root.drag-x = cur-x;
                         root.drag-y = cur-y;
 
-                        // Calculate which grid cell cursor is over
-                        let col = Math.floor((cur-x - root.grid-left + root.h-gap / 2) / (root.cell-width + root.h-gap));
-                        let row = Math.floor((cur-y - root.top-margin + root.v-gap / 2) / (root.cell-height + root.v-gap));
+                        // Calculate grid cell under cursor
+                        let raw-col = Math.floor((cur-x - root.grid-left + (root.cell-width + root.h-gap) / 2) / (root.cell-width + root.h-gap));
+                        let raw-row = Math.floor((cur-y - root.top-margin + (root.cell-height + root.v-gap) / 2) / (root.cell-height + root.v-gap));
+                        let col = Math.max(0, Math.min(root.columns - 1, raw-col));
+                        let row = Math.max(0, raw-row);
                         let target-idx = row * root.columns + col;
 
                         if (target-idx >= 0 && target-idx < root.items.length) {
                             root.drag-target-index = target-idx;
-                            let target-cell-x = root.grid-left + col * (root.cell-width + root.h-gap);
-                            let target-cell-y = root.top-margin + row * (root.cell-height + root.v-gap);
-                            let cell-center-x = target-cell-x + root.cell-width / 2;
-                            let cell-center-y = target-cell-y + root.icon-size / 2;
-                            let dist-x = Math.abs(cur-x - cell-center-x);
-                            let dist-y = Math.abs(cur-y - cell-center-y);
-                            root.drag-onto-item = (dist-x < 36px && dist-y < 36px);
+                            let target-cell-x = root.grid-left + col * (root.cell-width + root.h-gap) + root.cell-width / 2;
+                            let target-cell-y = root.top-margin + row * (root.cell-height + root.v-gap) + root.icon-size / 2;
+                            let dist-x = Math.abs(cur-x - target-cell-x);
+                            let dist-y = Math.abs(cur-y - target-cell-y);
+                            root.drag-onto-item = (dist-x < 38px && dist-y < 38px);
                         } else {
                             root.drag-target-index = -1;
                             root.drag-onto-item = false;
@@ -751,106 +655,54 @@ export component LauncherWindow inherits Window {
                     }
                 }
             }
-        }
-    }
 
-    // ---------------------------------------------------------
-    // Dragged Item Floating Proxy (Main Grid)
-    // ---------------------------------------------------------
-    if root.is-dragging && root.drag-source-index >= 0 && root.drag-source-index < root.items.length : Rectangle {
-        x: root.drag-x - 48px;
-        y: root.drag-y - 48px;
-        width: 96px;
-        height: 96px;
-        border-radius: 22px;
-        background: #1c2230dd;
-        border-width: 2px;
-        border-color: #3498dbee;
-        clip: true;
+            // 3. REMOVAL BADGE (Rendered strictly ON TOP of the drag sensor!)
+            if root.edit-mode : Rectangle {
+                x: parent.width - 28px;
+                y: 0px;
+                width: 26px;
+                height: 26px;
+                border-radius: 13px;
+                background: #e03838;
+                border-width: 1.5px;
+                border-color: #ffffff;
 
-        Image {
-            source: root.items[root.drag-source-index].is-group ? root.items[root.drag-source-index].preview1 : root.items[root.drag-source-index].icon;
-            width: parent.width * 0.70;
-            height: self.width;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            image-fit: contain;
-        }
+                Image {
+                    source: @image-url("../assets/icons/x.svg");
+                    width: 12px;
+                    height: 12px;
+                    image-fit: contain;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
 
-        // Grip badge
-        Rectangle {
-            x: 6px;
-            y: 6px;
-            width: 18px;
-            height: 18px;
-            border-radius: 9px;
-            background: #00000088;
-            Image {
-                source: @image-url("../assets/icons/grip-vertical.svg");
-                width: 10px;
-                height: 10px;
-                image-fit: contain;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.remove-item(item.id);
+                    }
+                }
             }
         }
     }
 
     // ---------------------------------------------------------
-    // Dragged Item Floating Proxy (Modal Extraction to Home Grid)
-    // ---------------------------------------------------------
-    if root.is-modal-dragging && root.modal-drag-source-index >= 0 && root.modal-drag-source-index < root.modal-apps.length : Rectangle {
-        x: root.modal-drag-x - 44px;
-        y: root.modal-drag-y - 44px;
-        width: 88px;
-        height: 88px;
-        border-radius: 20px;
-        background: #1c2230ee;
-        border-width: 2px;
-        border-color: root.modal-drag-outside ? #2ecc71ee : #3498dbee;
-        clip: true;
-
-        Image {
-            source: root.modal-apps[root.modal-drag-source-index].icon;
-            width: parent.width * 0.70;
-            height: self.width;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            image-fit: contain;
-        }
-
-        Rectangle {
-            x: 6px;
-            y: 6px;
-            width: 18px;
-            height: 18px;
-            border-radius: 9px;
-            background: #00000088;
-            Image {
-                source: root.modal-drag-outside ? @image-url("../assets/icons/folder-minus.svg") : @image-url("../assets/icons/grip-vertical.svg");
-                width: 10px;
-                height: 10px;
-                image-fit: contain;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-            }
-        }
-    }
-
-    // ---------------------------------------------------------
-    // Top Control Bar (Restored Edit Button + Aligned PillButtons)
+    // Top Control Bar (Navbar perfectly centered)
     // ---------------------------------------------------------
     control-bar := Rectangle {
         x: (root.width - self.width) / 2;
         y: 18px;
-        width: 326px;
-        height: 42px;
-        border-radius: 21px;
+        width: 334px;
+        height: 44px;
+        border-radius: 22px;
         background: #14172066;
         border-width: 1px;
         border-color: #ffffff28;
 
+        // Horizontally and Vertically centered layout
         HorizontalLayout {
+            y: (parent.height - 32px) / 2;
+            height: 32px;
             padding-left: 8px;
             padding-right: 8px;
             spacing: 6px;
@@ -861,6 +713,7 @@ export component LauncherWindow inherits Window {
                 icon: @image-url("../assets/icons/plus.svg");
                 text: "Add App";
                 icon-size: 14px;
+                btn-height: 32px;
                 clicked => { root.add-app-clicked(); }
             }
 
@@ -869,6 +722,7 @@ export component LauncherWindow inherits Window {
                 icon: @image-url("../assets/icons/folder-plus.svg");
                 text: "New Group";
                 icon-size: 15px;
+                btn-height: 32px;
                 clicked => { root.add-app-to-group-clicked(""); }
             }
 
@@ -878,6 +732,7 @@ export component LauncherWindow inherits Window {
                 text: root.edit-mode ? "Done" : "Edit";
                 active: root.edit-mode;
                 icon-size: 13px;
+                btn-height: 32px;
                 clicked => {
                     root.edit-mode = !root.edit-mode;
                     root.toggle-edit-mode();
@@ -894,7 +749,7 @@ export component LauncherWindow inherits Window {
         height: root.height;
         background: #00000055;
 
-        // Dismiss when clicking outside modal container (outside drag mode)
+        // Dismiss when clicking outside modal container
         modal-backdrop-touch := TouchArea {
             clicked => {
                 if (!root.is-modal-dragging) {
@@ -1052,6 +907,7 @@ export component LauncherWindow inherits Window {
                         width: modal-flickable.m-cell-w;
                         height: modal-flickable.m-cell-h;
 
+                        // 1. Modal App Presentation
                         ModalAppTile {
                             width: parent.width;
                             height: parent.height;
@@ -1059,17 +915,12 @@ export component LauncherWindow inherits Window {
                             edit-mode: root.edit-mode;
                             is-dragged: root.is-modal-dragging && root.modal-drag-source-index == idx;
                             activated => {
-                                if (!root.edit-mode) {
-                                    root.launch-app(mapp.id);
-                                    root.close-modal();
-                                }
-                            }
-                            remove => {
-                                root.remove-app-from-group(mapp.id);
+                                root.launch-app(mapp.id);
+                                root.close-modal();
                             }
                         }
 
-                        // Drag Sensor inside modal (active in Edit Mode to extract or reorder)
+                        // 2. Drag Sensor inside modal (active in Edit Mode to extract or reorder)
                         if root.edit-mode : TouchArea {
                             width: parent.width;
                             height: parent.height;
@@ -1080,7 +931,7 @@ export component LauncherWindow inherits Window {
                                         root.modal-drag-hold-pending = true;
                                         root.modal-pending-index = idx;
                                         let abs-x = modal-box.x + 28px + parent.x + self.mouse-x;
-                                        let abs-y = modal-box.y + 24px + 40px + 16px + parent.y + self.mouse-y;
+                                        let abs-y = modal-box.y + 24px + 56px + parent.y + self.mouse-y;
                                         root.modal-press-start-x = abs-x;
                                         root.modal-press-start-y = abs-y;
                                         root.modal-drag-x = abs-x;
@@ -1090,12 +941,16 @@ export component LauncherWindow inherits Window {
                                         modal-drag-timer.running = false;
                                         root.modal-drag-hold-pending = false;
                                         if (root.is-modal-dragging) {
-                                            if (root.modal-drag-outside && root.modal-drag-target-home-index >= 0) {
-                                                // Extract application from group onto home screen slot
-                                                root.extract-app-from-group(mapp.id, root.modal-drag-target-home-index);
-                                            } else if (!root.modal-drag-outside && root.modal-drag-target-modal-index >= 0 && root.modal-drag-target-modal-index != root.modal-drag-source-index) {
-                                                // Reorder within group
-                                                root.reorder-apps-in-group(root.modal-group-id, root.modal-drag-source-index, root.modal-drag-target-modal-index);
+                                            let src-idx = root.modal-drag-source-index;
+                                            if (src-idx >= 0 && src-idx < root.modal-apps.length) {
+                                                let src-app = root.modal-apps[src-idx];
+                                                if (root.modal-drag-outside && root.modal-drag-target-home-index >= 0) {
+                                                    // Extract application from group onto home screen slot
+                                                    root.extract-app-from-group(src-app.id, root.modal-drag-target-home-index);
+                                                } else if (!root.modal-drag-outside && root.modal-drag-target-modal-index >= 0 && root.modal-drag-target-modal-index != src-idx) {
+                                                    // Reorder within group
+                                                    root.reorder-apps-in-group(root.modal-group-id, src-idx, root.modal-drag-target-modal-index);
+                                                }
                                             }
                                             root.is-modal-dragging = false;
                                             root.modal-drag-source-index = -1;
@@ -1109,14 +964,17 @@ export component LauncherWindow inherits Window {
 
                             moved => {
                                 let abs-x = modal-box.x + 28px + parent.x + self.mouse-x;
-                                let abs-y = modal-box.y + 24px + 40px + 16px + parent.y + self.mouse-y;
+                                let abs-y = modal-box.y + 24px + 56px + parent.y + self.mouse-y;
 
+                                // Activate immediately on 8px movement!
                                 if (root.modal-drag-hold-pending) {
                                     let dx = Math.abs(abs-x - root.modal-press-start-x);
                                     let dy = Math.abs(abs-y - root.modal-press-start-y);
-                                    if (dx > 10px || dy > 10px) {
+                                    if (dx > 8px || dy > 8px) {
                                         modal-drag-timer.running = false;
                                         root.modal-drag-hold-pending = false;
+                                        root.is-modal-dragging = true;
+                                        root.modal-drag-source-index = root.modal-pending-index;
                                     }
                                 }
 
@@ -1130,8 +988,10 @@ export component LauncherWindow inherits Window {
 
                                     if (is-outside) {
                                         // Calculate home screen grid slot
-                                        let col = Math.floor((abs-x - root.grid-left + root.h-gap / 2) / (root.cell-width + root.h-gap));
-                                        let row = Math.floor((abs-y - root.top-margin + root.v-gap / 2) / (root.cell-height + root.v-gap));
+                                        let raw-col = Math.floor((abs-x - root.grid-left + (root.cell-width + root.h-gap) / 2) / (root.cell-width + root.h-gap));
+                                        let raw-row = Math.floor((abs-y - root.top-margin + (root.cell-height + root.v-gap) / 2) / (root.cell-height + root.v-gap));
+                                        let col = Math.max(0, Math.min(root.columns - 1, raw-col));
+                                        let row = Math.max(0, raw-row);
                                         let h-idx = row * root.columns + col;
                                         root.modal-drag-target-home-index = Math.max(0, Math.min(root.items.length, h-idx));
                                         root.modal-drag-target-modal-index = -1;
@@ -1152,8 +1012,119 @@ export component LauncherWindow inherits Window {
                                 }
                             }
                         }
+
+                        // 3. REMOVAL / EXTRACT BADGE (Rendered strictly ON TOP of modal drag sensor!)
+                        if root.edit-mode : Rectangle {
+                            x: parent.width - 24px;
+                            y: 0px;
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: #e74c3cee;
+                            border-width: 1.5px;
+                            border-color: #ffffff;
+
+                            Image {
+                                source: @image-url("../assets/icons/x.svg");
+                                width: 11px;
+                                height: 11px;
+                                image-fit: contain;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.remove-app-from-group(mapp.id);
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Dragged Item Floating Proxy (Main Grid) - Rendered at Top Z-Order
+    // ---------------------------------------------------------
+    if root.is-dragging && root.drag-source-index >= 0 && root.drag-source-index < root.items.length : Rectangle {
+        x: root.drag-x - 48px;
+        y: root.drag-y - 48px;
+        width: 96px;
+        height: 96px;
+        border-radius: 22px;
+        background: #1c2230dd;
+        border-width: 2px;
+        border-color: #3498dbee;
+        clip: true;
+
+        Image {
+            source: root.items[root.drag-source-index].is-group ? root.items[root.drag-source-index].preview1 : root.items[root.drag-source-index].icon;
+            width: parent.width * 0.70;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+        }
+
+        // Grip badge
+        Rectangle {
+            x: 6px;
+            y: 6px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: #00000088;
+            Image {
+                source: @image-url("../assets/icons/grip-vertical.svg");
+                width: 10px;
+                height: 10px;
+                image-fit: contain;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Dragged Item Floating Proxy (Modal Extraction to Home Grid) - Top Z-Order
+    // ---------------------------------------------------------
+    if root.is-modal-dragging && root.modal-drag-source-index >= 0 && root.modal-drag-source-index < root.modal-apps.length : Rectangle {
+        x: root.modal-drag-x - 44px;
+        y: root.modal-drag-y - 44px;
+        width: 88px;
+        height: 88px;
+        border-radius: 20px;
+        background: #1c2230ee;
+        border-width: 2px;
+        border-color: root.modal-drag-outside ? #2ecc71ee : #3498dbee;
+        clip: true;
+
+        Image {
+            source: root.modal-apps[root.modal-drag-source-index].icon;
+            width: parent.width * 0.70;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+        }
+
+        Rectangle {
+            x: 6px;
+            y: 6px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: #00000088;
+            Image {
+                source: root.modal-drag-outside ? @image-url("../assets/icons/folder-minus.svg") : @image-url("../assets/icons/grip-vertical.svg");
+                width: 10px;
+                height: 10px;
+                image-fit: contain;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
             }
         }
     }
