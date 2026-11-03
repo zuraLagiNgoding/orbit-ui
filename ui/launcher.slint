@@ -421,6 +421,8 @@ export component LauncherWindow inherits Window {
     callback extract-app-from-group(string, int);
     callback reorder-apps-in-group(string, int, int);
     callback toggle-edit-mode();
+    callback open-app-context-menu(string);
+    callback open-desktop-context-menu();
 
     // iPadOS-proportioned layout metrics
     property <length> icon-size: 88px;
@@ -512,6 +514,20 @@ export component LauncherWindow inherits Window {
         viewport-width: root.width;
         viewport-height: Math.max(self.height, root.top-margin + root.rows * root.cell-height + Math.max(0, root.rows - 1) * root.v-gap + root.bottom-margin);
 
+        // Desktop Background Context Menu TouchArea
+        background-touch := TouchArea {
+            width: parent.viewport-width;
+            height: parent.viewport-height;
+
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                    if (!root.modal-open && !root.is-dragging && !root.drag-hold-pending) {
+                        root.open-desktop-context-menu();
+                    }
+                }
+            }
+        }
+
         for item[i] in root.items: Rectangle {
             x: root.grid-left + Math.mod(i, root.columns) * (root.cell-width + root.h-gap);
             y: root.top-margin + Math.floor(i / root.columns) * (root.cell-height + root.v-gap);
@@ -601,6 +617,12 @@ export component LauncherWindow inherits Window {
                                         root.launch-app(item.id);
                                     }
                                 }
+                            }
+                        }
+                    } else if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                        if (!root.is-dragging && !root.drag-hold-pending) {
+                            if (!item.is-group) {
+                                root.open-app-context-menu(item.id);
                             }
                         }
                     }
@@ -1221,6 +1243,14 @@ export component LauncherWindow inherits Window {
                                                 root.launch-app(mapp.id);
                                             }
                                         }
+                                    }
+                                } else if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                                    if (!root.is-modal-dragging && !root.modal-drag-hold-pending) {
+                                        if (root.modal-renaming) {
+                                            root.modal-edit-name = root.modal-group-name;
+                                            root.modal-renaming = false;
+                                        }
+                                        root.open-app-context-menu(mapp.id);
                                     }
                                 }
                             }

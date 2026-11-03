@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SC_MINIMIZE, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_SHOWNA, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
     WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST,
+    WS_EX_TOPMOST, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
 };
 use windows::core::{BOOL, w};
 
@@ -281,6 +281,11 @@ unsafe extern "system" fn subclass_proc(
                     }
                 }
                 return LRESULT(0);
+            }
+            WM_DRAWITEM | WM_INITMENUPOPUP | WM_MEASUREITEM | WM_MENUCHAR => {
+                if let Some(res) = crate::context_menu::handle_menu_message(msg, wparam, lparam) {
+                    return res;
+                }
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 // Explorer restarted: desktop windows were re-created.

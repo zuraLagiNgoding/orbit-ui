@@ -161,3 +161,52 @@ fn test_add_from_path() {
         assert!(rec.full_bleed); // Photoshop is full bleed
     }
 }
+
+
+#[test]
+fn test_native_context_menus() {
+    let desktop = unsafe { windows::Win32::UI::Shell::SHGetDesktopFolder() };
+    assert!(desktop.is_ok(), "SHGetDesktopFolder should succeed");
+    let desktop_folder = desktop.unwrap();
+
+    let cm: windows::core::Result<windows::Win32::UI::Shell::IContextMenu> =
+        unsafe { desktop_folder.CreateViewObject(windows::Win32::Foundation::HWND(std::ptr::null_mut())) };
+    assert!(cm.is_ok(), "CreateViewObject for IContextMenu should succeed on desktop folder");
+
+    let notepad = std::path::Path::new("C:\\Windows\\notepad.exe");
+    if notepad.exists() {
+        let mut wide: Vec<u16> = notepad.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        let mut pidl = std::ptr::null_mut();
+        let parse_res = unsafe {
+            windows::Win32::UI::Shell::SHParseDisplayName(
+                windows::core::PCWSTR(wide.as_ptr()),
+                None,
+                &mut pidl,
+                0,
+                None,
+            )
+        };
+        assert!(parse_res.is_ok(), "SHParseDisplayName for notepad.exe should succeed");
+
+        let mut child_pidl = std::ptr::null_mut();
+        let parent_res: windows::core::Result<windows::Win32::UI::Shell::IShellFolder> =
+            unsafe { windows::Win32::UI::Shell::SHBindToParent(pidl, Some(&mut child_pidl)) };
+        assert!(parent_res.is_ok(), "SHBindToParent should succeed");
+        let parent_folder = parent_res.unwrap();
+
+        let child_slice = [child_pidl as *const _];
+        let file_cm: windows::core::Result<windows::Win32::UI::Shell::IContextMenu> = unsafe {
+            parent_folder.GetUIObjectOf(
+                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                &child_slice,
+                None,
+            )
+        };
+        assert!(file_cm.is_ok(), "GetUIObjectOf IContextMenu for notepad.exe should succeed");
+
+        unsafe {
+            windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+        }
+    }
+}

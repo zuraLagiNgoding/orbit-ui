@@ -4,6 +4,7 @@ mod apps;
 mod autostart;
 mod cache;
 mod config;
+mod context_menu;
 mod desktop;
 mod log;
 
@@ -418,6 +419,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 let cur = ui.get_edit_mode();
                 log!("edit_mode: toggled to {}", cur);
+            }
+        });
+    }
+
+    // 16. Context Menu: Open Native App Context Menu
+    {
+        let hwnd_clone = hwnd_cell.clone();
+        let cfg_clone = config_arc.clone();
+        ui.on_open_app_context_menu(move |app_id| {
+            let hwnd = *hwnd_clone.lock().unwrap();
+            let aid = app_id.to_string();
+            let cfg = cfg_clone.lock().unwrap();
+            if let Some(app) = cfg.apps.iter().find(|a| a.id == aid) {
+                let target_path = std::path::PathBuf::from(&app.target);
+                let args = if app.arguments.trim().is_empty() { None } else { Some(app.arguments.as_str()) };
+                let working_dir = if app.working_dir.trim().is_empty() { None } else { Some(app.working_dir.as_str()) };
+                log!("context_menu: opening native context menu for app '{}' ({})", app.name, app.target);
+                if let Err(e) = context_menu::show_file_context_menu(hwnd, &target_path, args, working_dir, None) {
+                    log!("context_menu: failed to show file context menu: {e}");
+                }
+            }
+        });
+    }
+
+    // 17. Context Menu: Open Native Desktop Context Menu
+    {
+        let hwnd_clone = hwnd_cell.clone();
+        ui.on_open_desktop_context_menu(move || {
+            let hwnd = *hwnd_clone.lock().unwrap();
+            log!("context_menu: opening native desktop background context menu");
+            if let Err(e) = context_menu::show_desktop_context_menu(hwnd, None) {
+                log!("context_menu: failed to show desktop context menu: {e}");
             }
         });
     }
