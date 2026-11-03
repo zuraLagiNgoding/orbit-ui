@@ -359,6 +359,7 @@ export component LauncherWindow inherits Window {
 
     in property <[GridItem]> items: [];
     in-out property <bool> edit-mode: false;
+    in-out property <bool> navbar-hidden: false;
 
     // Group Modal state
     in property <bool> modal-open: false;
@@ -689,8 +690,9 @@ export component LauncherWindow inherits Window {
                                     root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
                                 }
                             }
-                            root.drop-indicator-y = cell-y + 4px;
-                            root.drop-indicator-h = root.cell-height - 8px;
+                            let line-h = 60px;
+                            root.drop-indicator-y = cell-y + (root.icon-size - line-h) / 2 - 4px;
+                            root.drop-indicator-h = line-h;
                             root.drop-indicator-visible = true;
                         } else if (!root.drag-onto-item) {
                             root.drop-indicator-visible = false;
@@ -728,40 +730,20 @@ export component LauncherWindow inherits Window {
             }
         }
 
-        // Visual Drop Insertion Indicator (Neon Sky-Blue Bar with rounded terminal caps)
+        // Visual Drop Insertion Indicator (Clean, Simple Neon Line without circular decorations)
         if root.drop-indicator-visible : Rectangle {
             x: root.drop-indicator-x;
             y: root.drop-indicator-y;
-            width: 4px;
+            width: 3.5px;
             height: root.drop-indicator-h;
-            border-radius: 2px;
+            border-radius: 1.75px;
             background: #38bdf8;
             opacity: 0.95;
-            drop-shadow-color: #38bdf899;
-            drop-shadow-blur: 8px;
+            drop-shadow-color: #38bdf8aa;
+            drop-shadow-blur: 6px;
 
             animate x { duration: 100ms; easing: ease-out; }
             animate y { duration: 100ms; easing: ease-out; }
-
-            // Top terminal dot
-            Rectangle {
-                x: -2px;
-                y: -2px;
-                width: 8px;
-                height: 8px;
-                border-radius: 4px;
-                background: #38bdf8;
-            }
-
-            // Bottom terminal dot
-            Rectangle {
-                x: -2px;
-                y: parent.height - 6px;
-                width: 8px;
-                height: 8px;
-                border-radius: 4px;
-                background: #38bdf8;
-            }
         }
     }
 
@@ -770,13 +752,17 @@ export component LauncherWindow inherits Window {
     // ---------------------------------------------------------
     control-bar := Rectangle {
         x: (root.width - self.width) / 2;
-        y: 20px;
-        width: 320px;
+        y: root.navbar-hidden ? -60px : 20px;
+        opacity: root.navbar-hidden ? 0.0 : 1.0;
+        width: 390px;
         height: 44px;
         border-radius: 22px;
         background: #1e222edd;
         border-width: 1px;
         border-color: #ffffff28;
+
+        animate y { duration: 220ms; easing: ease-out; }
+        animate opacity { duration: 180ms; easing: ease-out; }
 
         HorizontalLayout {
             y: (parent.height - 32px) / 2;
@@ -812,6 +798,78 @@ export component LauncherWindow inherits Window {
                 clicked => {
                     root.edit-mode = !root.edit-mode;
                     root.toggle-edit-mode();
+                }
+            }
+
+            // Hide Navbar Button
+            PillButton {
+                icon: @image-url("../assets/icons/chevron-up.svg");
+                text: "Hide";
+                icon-size: 13px;
+                btn-height: 32px;
+                clicked => {
+                    root.navbar-hidden = true;
+                }
+            }
+        }
+    }
+
+    // Top-edge reveal zone & Show Button (Active when navbar is hidden)
+    if root.navbar-hidden && !root.is-dragging && !root.is-modal-dragging : Rectangle {
+        x: (root.width - 200px) / 2;
+        y: 0px;
+        width: 200px;
+        height: 48px;
+
+        top-reveal-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        show-btn := Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (top-reveal-touch.has-hover || show-touch.has-hover) ? 10px : -36px;
+            width: 82px;
+            height: 28px;
+            border-radius: 14px;
+            background: #1e222edd;
+            border-width: 1px;
+            border-color: #ffffff28;
+            opacity: (top-reveal-touch.has-hover || show-touch.has-hover) ? 1.0 : 0.0;
+
+            animate y { duration: 180ms; easing: ease-out; }
+            animate opacity { duration: 150ms; easing: ease-out; }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 5px;
+
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    y: (parent.height - self.height) / 2;
+                    Image {
+                        source: @image-url("../assets/icons/chevron-down.svg");
+                        width: 100%;
+                        height: 100%;
+                        image-fit: contain;
+                    }
+                }
+
+                Text {
+                    text: "Show";
+                    color: #ffffff;
+                    font-size: 12px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            show-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.navbar-hidden = false;
                 }
             }
         }
@@ -956,7 +1014,7 @@ export component LauncherWindow inherits Window {
                                     alignment: center;
 
                                     rename-input := TextInput {
-                                        width: 180px;
+                                        width: 190px;
                                         text <=> root.modal-edit-name;
                                         color: #ffffff;
                                         font-size: 16px;
@@ -974,18 +1032,19 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
 
-                                    // Confirm Button (Green Checkmark)
+                                    // Minimal transparent confirm check button (no colored/green background)
                                     Rectangle {
                                         width: 26px;
                                         height: 26px;
-                                        border-radius: 5px;
-                                        background: confirm-touch.has-hover ? #22c55e : #22c55ecc;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 6px;
+                                        background: confirm-touch.has-hover ? #ffffff22 : transparent;
                                         animate background { duration: 100ms; }
 
                                         Image {
                                             source: @image-url("../assets/icons/check.svg");
-                                            width: 13px;
-                                            height: 13px;
+                                            width: 14px;
+                                            height: 14px;
                                             image-fit: contain;
                                             x: (parent.width - self.width) / 2;
                                             y: (parent.height - self.height) / 2;
@@ -1000,32 +1059,6 @@ export component LauncherWindow inherits Window {
                                                 } else {
                                                     root.modal-edit-name = root.modal-group-name;
                                                 }
-                                                root.modal-renaming = false;
-                                            }
-                                        }
-                                    }
-
-                                    // Cancel Button (Red X)
-                                    Rectangle {
-                                        width: 26px;
-                                        height: 26px;
-                                        border-radius: 5px;
-                                        background: cancel-touch.has-hover ? #ef4444 : #ef444499;
-                                        animate background { duration: 100ms; }
-
-                                        Image {
-                                            source: @image-url("../assets/icons/x.svg");
-                                            width: 11px;
-                                            height: 11px;
-                                            image-fit: contain;
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                        }
-
-                                        cancel-touch := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                root.modal-edit-name = root.modal-group-name;
                                                 root.modal-renaming = false;
                                             }
                                         }
@@ -1178,8 +1211,11 @@ export component LauncherWindow inherits Window {
                                             root.modal-drag-hold-pending = false;
                                         } else if (root.modal-drag-hold-pending) {
                                             root.modal-drag-hold-pending = false;
-                                            // Normal clean click on modal app: launch without closing modal!
-                                            if (!root.edit-mode) {
+                                            // Cancel rename if renaming
+                                            if (root.modal-renaming) {
+                                                root.modal-edit-name = root.modal-group-name;
+                                                root.modal-renaming = false;
+                                            } else if (!root.edit-mode) {
                                                 root.modal-launching-index = idx;
                                                 launch-reset.running = true;
                                                 root.launch-app(mapp.id);
@@ -1254,8 +1290,9 @@ export component LauncherWindow inherits Window {
                                                 root.drop-indicator-x = cell-x + root.cell-width + (root.h-gap / 2) - 2px;
                                             }
                                         }
-                                        root.drop-indicator-y = cell-y + 4px;
-                                        root.drop-indicator-h = root.cell-height - 8px;
+                                        let line-h = 60px;
+                                        root.drop-indicator-y = cell-y + (root.icon-size - line-h) / 2 - 4px;
+                                        root.drop-indicator-h = line-h;
                                         root.drop-indicator-visible = true;
                                         root.modal-drag-target-modal-index = -1;
                                     } else {
