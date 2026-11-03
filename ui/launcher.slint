@@ -35,6 +35,75 @@ export struct WorkspaceItem {
     item_count: int,
 }
 
+export struct WidgetStickyChecklistUi {
+    id: string,
+    text: string,
+    checked: bool,
+}
+
+export struct WidgetStickyTabUi {
+    index: int,
+    title: string,
+    active: bool,
+}
+
+export struct WidgetTodoTaskUi {
+    id: string,
+    title: string,
+    completed: bool,
+    due_date: string,
+    priority: string,
+}
+
+export struct WidgetItemUi {
+    id: string,
+    widget_type: string, // "clock", "sticky_notes", "todo_list", "image"
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    min_w: length,
+    min_h: length,
+    max_w: length,
+    max_h: length,
+
+    // Clock & Date fields
+    clock_time: string,
+    clock_period: string,
+    clock_date: string,
+    clock_weekday: string,
+    clock_use_24h: bool,
+    clock_show_seconds: bool,
+    clock_show_weekday: bool,
+    clock_date_format: string,
+
+    // Image Widget fields
+    image_data: image,
+    image_has_data: bool,
+    image_missing_file: bool,
+    image_count: int,
+    image_active_index: int,
+    image_display_mode: string, // "cover", "contain", "stretch"
+    image_slideshow_enabled: bool,
+    image_slideshow_interval: int,
+    image_file_label: string,
+
+    // Sticky Notes fields
+    sticky_note_count: int,
+    sticky_active_index: int,
+    sticky_title: string,
+    sticky_content: string,
+    sticky_color: string, // "yellow", "blue", "green", "pink", "purple", "slate"
+    sticky_format_mode: string, // "text", "bullets", "checklist"
+    sticky_tabs: [WidgetStickyTabUi],
+    sticky_checklist: [WidgetStickyChecklistUi],
+
+    // To-do List fields
+    todo_tasks: [WidgetTodoTaskUi],
+    todo_incomplete_count: int,
+    todo_completed_count: int,
+}
+
 // -------------------------------------------------------------
 // Component: PillButton (Pixel-perfect icon + text button)
 // -------------------------------------------------------------
@@ -397,6 +466,1367 @@ component ModalAppTile inherits Rectangle {
 }
 
 // -------------------------------------------------------------
+// Component: ClockWidgetCard (Modular Clock & Date Widget)
+// -------------------------------------------------------------
+component ClockWidgetCard inherits Rectangle {
+    in property <WidgetItemUi> widget;
+    callback toggle-24h(string);
+    callback toggle-seconds(string);
+    callback toggle-weekday(string);
+    callback cycle-date-format(string);
+
+    clip: true;
+
+    VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 10px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 4px;
+        alignment: space-between;
+
+        // Top Row: Weekday label
+        if root.widget.clock_show_weekday && root.widget.clock_weekday != "" : Text {
+            text: root.widget.clock_weekday;
+            color: #38bdf8;
+            font-size: 12px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        // Center Row: Large Readable Local Time + AM/PM
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            Text {
+                text: root.widget.clock_time;
+                color: #ffffff;
+                font-size: root.height > 190px ? 44px : 34px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            if !root.widget.clock_use_24h && root.widget.clock_period != "" : Text {
+                text: root.widget.clock_period;
+                color: #ffffffb8;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: bottom;
+            }
+        }
+
+        // Date Line
+        Text {
+            text: root.widget.clock_date;
+            color: #e2e8f0;
+            font-size: 13px;
+            font-weight: 500;
+            overflow: elide;
+        }
+
+        // Compact Format Controls Row
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: start;
+
+            // 12h / 24h pill
+            Rectangle {
+                height: 20px;
+                width: 36px;
+                border-radius: 10px;
+                background: root.widget.clock_use_24h ? #38bdf838 : (fmt24-touch.has-hover ? #ffffff22 : #ffffff12);
+                border-width: 1px;
+                border-color: root.widget.clock_use_24h ? #38bdf888 : #ffffff1e;
+                Text {
+                    text: root.widget.clock_use_24h ? "24h" : "12h";
+                    color: #ffffff;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                fmt24-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-24h(root.widget.id); }
+                }
+            }
+
+            // Seconds pill
+            Rectangle {
+                height: 20px;
+                width: 38px;
+                border-radius: 10px;
+                background: root.widget.clock_show_seconds ? #38bdf838 : (sec-touch.has-hover ? #ffffff22 : #ffffff12);
+                border-width: 1px;
+                border-color: root.widget.clock_show_seconds ? #38bdf888 : #ffffff1e;
+                Text {
+                    text: ":sec";
+                    color: #ffffff;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                sec-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-seconds(root.widget.id); }
+                }
+            }
+
+            // Weekday toggle pill
+            Rectangle {
+                height: 20px;
+                width: 38px;
+                border-radius: 10px;
+                background: root.widget.clock_show_weekday ? #38bdf838 : (day-touch.has-hover ? #ffffff22 : #ffffff12);
+                border-width: 1px;
+                border-color: root.widget.clock_show_weekday ? #38bdf888 : #ffffff1e;
+                Text {
+                    text: "Day";
+                    color: #ffffff;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                day-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-weekday(root.widget.id); }
+                }
+            }
+
+            // Date format cycle pill
+            Rectangle {
+                height: 20px;
+                width: 48px;
+                border-radius: 10px;
+                background: dfmt-touch.has-hover ? #ffffff26 : #ffffff12;
+                border-width: 1px;
+                border-color: #ffffff1e;
+                Text {
+                    text: root.widget.clock_date_format == "iso" ? "ISO" : (root.widget.clock_date_format == "short" ? "Short" : "Long");
+                    color: #ffffff;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                dfmt-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.cycle-date-format(root.widget.id); }
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------
+// Component: ImageWidgetCard (Modular Image & Slideshow Widget)
+// -------------------------------------------------------------
+component ImageWidgetCard inherits Rectangle {
+    in property <WidgetItemUi> widget;
+    callback pick-image(string, bool); // (widget_id, append)
+    callback remove-current-image(string);
+    callback step-image(string, int);
+    callback set-display-mode(string, string);
+    callback toggle-slideshow(string);
+    callback cycle-slideshow-interval(string);
+
+    clip: true;
+
+    // Image Content or Fallback State
+    Rectangle {
+        x: 8px;
+        y: 2px;
+        width: parent.width - 16px;
+        height: parent.height - 38px;
+        border-radius: 14px;
+        clip: true;
+        background: #0f131c88;
+
+        if root.widget.image_has_data : Image {
+            width: 100%;
+            height: 100%;
+            source: root.widget.image_data;
+            image-fit: root.widget.image_display_mode == "contain"
+                ? ImageFit.contain
+                : (root.widget.image_display_mode == "stretch" ? ImageFit.fill : ImageFit.cover);
+            image-rendering: smooth;
+        }
+
+        if !root.widget.image_has_data : VerticalLayout {
+            alignment: center;
+            spacing: 6px;
+            padding: 12px;
+
+            Text {
+                text: root.widget.image_missing_file ? "Image File Unavailable" : "No Image Selected";
+                color: #ffffffd8;
+                font-size: 13px;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: root.widget.image_missing_file
+                    ? "The original file was moved or deleted."
+                    : "Select a PNG, JPG, WebP, or BMP photo.";
+                color: #94a3b8;
+                font-size: 11px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 108px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: empty-pick-touch.has-hover ? #38bdf855 : #ffffff22;
+                    border-width: 1px;
+                    border-color: #ffffff38;
+                    Text {
+                        text: "Choose Image";
+                        color: #ffffff;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    empty-pick-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.pick-image(root.widget.id, false); }
+                    }
+                }
+            }
+        }
+
+        // Prev / Next overlay arrows when multiple images exist
+        if root.widget.image_count > 1 : Rectangle {
+            x: 6px;
+            y: (parent.height - 24px) / 2;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: prev-img-touch.has-hover ? #000000aa : #00000066;
+            Text {
+                text: "‹";
+                color: #ffffff;
+                font-size: 15px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            prev-img-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.step-image(root.widget.id, -1); }
+            }
+        }
+
+        if root.widget.image_count > 1 : Rectangle {
+            x: parent.width - 30px;
+            y: (parent.height - 24px) / 2;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: next-img-touch.has-hover ? #000000aa : #00000066;
+            Text {
+                text: "›";
+                color: #ffffff;
+                font-size: 15px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            next-img-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.step-image(root.widget.id, 1); }
+            }
+        }
+    }
+
+    // Bottom Controls Bar: Choose, +Add, Mode (Cover/Contain/Stretch), Slideshow, Clear
+    HorizontalLayout {
+        x: 8px;
+        y: parent.height - 30px;
+        width: parent.width - 32px;
+        height: 24px;
+        spacing: 4px;
+        alignment: start;
+
+        // Replace / Select Image
+        Rectangle {
+            height: 20px;
+            width: 48px;
+            border-radius: 10px;
+            background: pick-touch.has-hover ? #ffffff28 : #ffffff14;
+            Text {
+                text: "Select";
+                color: #ffffff;
+                font-size: 10px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            pick-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.pick-image(root.widget.id, false); }
+            }
+        }
+
+        // Add more images for slideshow
+        Rectangle {
+            height: 20px;
+            width: 38px;
+            border-radius: 10px;
+            background: add-img-touch.has-hover ? #ffffff28 : #ffffff14;
+            Text {
+                text: "+Img";
+                color: #ffffff;
+                font-size: 10px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            add-img-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.pick-image(root.widget.id, true); }
+            }
+        }
+
+        // Cycle Display Mode (Cover -> Contain -> Stretch)
+        Rectangle {
+            height: 20px;
+            width: 52px;
+            border-radius: 10px;
+            background: mode-touch.has-hover ? #38bdf844 : #ffffff14;
+            Text {
+                text: root.widget.image_display_mode == "contain"
+                    ? "Contain"
+                    : (root.widget.image_display_mode == "stretch" ? "Stretch" : "Cover");
+                color: #ffffff;
+                font-size: 10px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            mode-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    let next = root.widget.image_display_mode == "cover"
+                        ? "contain"
+                        : (root.widget.image_display_mode == "contain" ? "stretch" : "cover");
+                    root.set-display-mode(root.widget.id, next);
+                }
+            }
+        }
+
+        // Slideshow toggle
+        if root.widget.image_count > 1 : Rectangle {
+            height: 20px;
+            width: 44px;
+            border-radius: 10px;
+            background: root.widget.image_slideshow_enabled ? #38bdf844 : (slide-touch.has-hover ? #ffffff28 : #ffffff14);
+            border-width: root.widget.image_slideshow_enabled ? 1px : 0px;
+            border-color: #38bdf8aa;
+            Text {
+                text: root.widget.image_slideshow_enabled ? "Slide" : "Pause";
+                color: #ffffff;
+                font-size: 10px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            slide-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggle-slideshow(root.widget.id); }
+            }
+        }
+
+        // Slideshow interval cycle
+        if root.widget.image_count > 1 && root.widget.image_slideshow_enabled : Rectangle {
+            height: 20px;
+            width: 32px;
+            border-radius: 10px;
+            background: intv-touch.has-hover ? #ffffff28 : #ffffff14;
+            Text {
+                text: root.widget.image_slideshow_interval + "s";
+                color: #ffffff;
+                font-size: 10px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            intv-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.cycle-slideshow-interval(root.widget.id); }
+            }
+        }
+
+        // Remove current image reference (never deletes file on disk)
+        if root.widget.image_count > 0 : Rectangle {
+            height: 20px;
+            width: 36px;
+            border-radius: 10px;
+            background: clr-img-touch.has-hover ? #e0383888 : #ffffff14;
+            Text {
+                text: "Clear";
+                color: #ffffff;
+                font-size: 10px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            clr-img-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.remove-current-image(root.widget.id); }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------
+// Component: StickyNotesWidgetCard (Modular Multi-Note Sticky Notes Widget)
+// -------------------------------------------------------------
+component StickyNotesWidgetCard inherits Rectangle {
+    in property <WidgetItemUi> widget;
+    callback add-note(string);
+    callback delete-note(string, int);
+    callback select-note(string, int);
+    callback update-note(string, string, string, bool); // (widget_id, title, content, save_now)
+    callback set-color(string, string);
+    callback set-format-mode(string, string);
+    callback add-checklist-item(string, string);
+    callback toggle-checklist-item(string, string);
+    callback delete-checklist-item(string, string);
+
+    property <string> new-check-text: "";
+
+    clip: true;
+
+    VerticalLayout {
+        padding-top: 4px;
+        padding-bottom: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+
+        // 1. Multi-Note Tab Strip + Add/Delete Note Buttons
+        HorizontalLayout {
+            height: 22px;
+            spacing: 4px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+
+                for tab in root.widget.sticky_tabs : Rectangle {
+                    height: 20px;
+                    width: 58px;
+                    border-radius: 10px;
+                    background: tab.active ? #ffffff30 : (tab-touch.has-hover ? #ffffff1c : #ffffff0e);
+                    border-width: tab.active ? 1px : 0px;
+                    border-color: #ffffff55;
+
+                    Text {
+                        width: parent.width - 8px;
+                        x: 4px;
+                        text: tab.title;
+                        color: #ffffff;
+                        font-size: 10px;
+                        font-weight: tab.active ? 700 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    tab-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-note(root.widget.id, tab.index); }
+                    }
+                }
+
+                // + New Note tab button
+                Rectangle {
+                    width: 22px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: add-note-touch.has-hover ? #ffffff30 : #ffffff14;
+                    Text {
+                        text: "+";
+                        color: #ffffff;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    add-note-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.add-note(root.widget.id); }
+                    }
+                }
+            }
+
+            // Delete active note button (when > 1 note)
+            if root.widget.sticky_note_count > 1 : Rectangle {
+                width: 22px;
+                height: 20px;
+                border-radius: 10px;
+                background: del-note-touch.has-hover ? #e0383888 : #ffffff14;
+                Image {
+                    source: @image-url("../assets/icons/trash-2.svg");
+                    width: 11px;
+                    height: 11px;
+                    image-fit: contain;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+                del-note-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.delete-note(root.widget.id, root.widget.sticky_active_index); }
+                }
+            }
+        }
+
+        // 2. Color Picker Dots + Format Mode Selector (Text / • Bullets / ☑ Checklist)
+        HorizontalLayout {
+            height: 20px;
+            spacing: 5px;
+            alignment: space-between;
+
+            // 6 subtle sticky note colors
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+
+                for col-item in [
+                    { name: "yellow", hex: #facc15 },
+                    { name: "blue", hex: #38bdf8 },
+                    { name: "green", hex: #4ade80 },
+                    { name: "pink", hex: #f472b6 },
+                    { name: "purple", hex: #c084fc },
+                    { name: "slate", hex: #94a3b8 },
+                ] : Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: col-item.hex;
+                    border-width: root.widget.sticky_color == col-item.name ? 2px : 1px;
+                    border-color: root.widget.sticky_color == col-item.name ? #ffffff : #00000044;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-color(root.widget.id, col-item.name); }
+                    }
+                }
+            }
+
+            // Format mode pills: Text | • List | ☑ Check
+            HorizontalLayout {
+                spacing: 3px;
+                alignment: end;
+
+                Rectangle {
+                    height: 18px;
+                    width: 34px;
+                    border-radius: 9px;
+                    background: root.widget.sticky_format_mode == "text" ? #ffffff30 : #ffffff12;
+                    Text {
+                        text: "Text";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-format-mode(root.widget.id, "text"); }
+                    }
+                }
+
+                Rectangle {
+                    height: 18px;
+                    width: 40px;
+                    border-radius: 9px;
+                    background: root.widget.sticky_format_mode == "bullets" ? #ffffff30 : #ffffff12;
+                    Text {
+                        text: "• List";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-format-mode(root.widget.id, "bullets"); }
+                    }
+                }
+
+                Rectangle {
+                    height: 18px;
+                    width: 46px;
+                    border-radius: 9px;
+                    background: root.widget.sticky_format_mode == "checklist" ? #ffffff30 : #ffffff12;
+                    Text {
+                        text: "☑ Check";
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-format-mode(root.widget.id, "checklist"); }
+                    }
+                }
+            }
+        }
+
+        // 3. Editable Note Body (Text / Bullets Mode vs Checklist Mode)
+        if root.widget.sticky_format_mode != "checklist" : Rectangle {
+            height: root.height - 96px;
+            border-radius: 10px;
+            background: #00000028;
+            border-width: note-editor.has-focus ? 1.5px : 1px;
+            border-color: note-editor.has-focus ? #38bdf8cc : #ffffff1e;
+            clip: true;
+
+            // Absorb pointer events so selecting/editing text never drags widget or pans workspace
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: text;
+                clicked => {
+                    note-editor.focus();
+                }
+                scroll-event(event) => {
+                    if (event.delta-y < 0px) {
+                        note-flick.viewport-y = Math.max(note-flick.height - note-flick.viewport-height, note-flick.viewport-y - 28px);
+                    } else if (event.delta-y > 0px) {
+                        note-flick.viewport-y = Math.min(0px, note-flick.viewport-y + 28px);
+                    }
+                    return accept;
+                }
+            }
+
+            note-flick := Flickable {
+                x: 8px;
+                y: 6px;
+                width: parent.width - 16px;
+                height: parent.height - 12px;
+                viewport-width: self.width;
+                viewport-height: Math.max(self.height, note-editor.preferred-height + 16px);
+                interactive: false;
+
+                if note-editor.text == "" && !note-editor.has-focus : Text {
+                    x: 0px;
+                    y: 0px;
+                    text: root.widget.sticky_format_mode == "bullets"
+                        ? "• Click here to write bullet points..."
+                        : "Click here to type a note... (Ctrl+A, Ctrl+C, Ctrl+V)";
+                    color: #ffffff66;
+                    font-size: 12px;
+                }
+
+                note-editor := TextInput {
+                    width: parent.width;
+                    height: Math.max(parent.height, self.preferred-height + 8px);
+                    text: root.widget.sticky_content;
+                    color: #ffffff;
+                    selection-background-color: #0284c7;
+                    selection-foreground-color: #ffffff;
+                    font-size: 13px;
+                    font-weight: 400;
+                    single-line: false;
+                    wrap: word-wrap;
+                    edited => {
+                        root.update-note(root.widget.id, root.widget.sticky_title, self.text, false);
+                    }
+                    key-pressed(event) => {
+                        if (event.text == Key.Return && root.widget.sticky_format_mode == "bullets") {
+                            self.text = self.text + "\n• ";
+                            root.update-note(root.widget.id, root.widget.sticky_title, self.text, false);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+            }
+        }
+
+        // Checklist Mode Body
+        if root.widget.sticky_format_mode == "checklist" : VerticalLayout {
+            height: root.height - 96px;
+            spacing: 6px;
+
+            // Add checklist item bar
+            Rectangle {
+                height: 26px;
+                border-radius: 8px;
+                background: #00000030;
+                border-width: chk-input.has-focus ? 1.5px : 1px;
+                border-color: chk-input.has-focus ? #38bdf8cc : #ffffff22;
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { chk-input.focus(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 4px;
+                    spacing: 4px;
+                    alignment: space-between;
+
+                    chk-input := TextInput {
+                        width: parent.width - 36px;
+                        text <=> root.new-check-text;
+                        color: #ffffff;
+                        selection-background-color: #0284c7;
+                        selection-foreground-color: #ffffff;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accepted => {
+                            if (root.new-check-text != "") {
+                                root.add-checklist-item(root.widget.id, root.new-check-text);
+                                root.new-check-text = "";
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: add-chk-touch.has-hover ? #ffffff30 : #ffffff18;
+                        Text {
+                            text: "+";
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        add-chk-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if (root.new-check-text != "") {
+                                    root.add-checklist-item(root.widget.id, root.new-check-text);
+                                    root.new-check-text = "";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Scrollable checklist items
+            Flickable {
+                height: parent.height - 32px;
+                viewport-width: self.width;
+                viewport-height: Math.max(self.height, root.widget.sticky_checklist.length * 26px + 4px);
+
+                TouchArea {
+                    width: parent.viewport-width;
+                    height: parent.viewport-height;
+                    scroll-event(event) => {
+                        return accept;
+                    }
+                }
+
+                for chk[cidx] in root.widget.sticky_checklist : Rectangle {
+                    x: 0px;
+                    y: cidx * 26px;
+                    width: parent.width;
+                    height: 24px;
+                    border-radius: 6px;
+                    background: #ffffff0c;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 6px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 15px;
+                                height: 15px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: chk.checked ? #38bdf8 : transparent;
+                                border-width: 1.5px;
+                                border-color: chk.checked ? #38bdf8 : #ffffff88;
+
+                                if chk.checked : Image {
+                                    source: @image-url("../assets/icons/check.svg");
+                                    width: 10px;
+                                    height: 10px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-checklist-item(root.widget.id, chk.id); }
+                                }
+                            }
+
+                            Text {
+                                text: chk.text;
+                                color: chk.checked ? #ffffff70 : #ffffff;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 16px;
+                            height: 16px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: del-c-touch.has-hover ? #e0383888 : transparent;
+                            Text {
+                                text: "×";
+                                color: #ffffffaa;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            del-c-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.delete-checklist-item(root.widget.id, chk.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------
+// Component: TodoListWidgetCard (Modular To-do List Widget)
+// -------------------------------------------------------------
+component TodoListWidgetCard inherits Rectangle {
+    in property <WidgetItemUi> widget;
+    callback add-task(string, string, string, string); // (widget_id, title, priority, due_date)
+    callback toggle-task(string, string);
+    callback edit-task(string, string, string);
+    callback delete-task(string, string);
+    callback reorder-task(string, string, int);
+    callback cycle-task-priority(string, string);
+    callback cycle-task-due-date(string, string);
+    callback clear-completed(string);
+
+    property <string> draft-title: "";
+    property <string> draft-priority: "none";
+    property <string> draft-due: "";
+    property <string> editing-task-id: "";
+    property <string> editing-task-title: "";
+
+    clip: true;
+
+    VerticalLayout {
+        padding-top: 4px;
+        padding-bottom: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+
+        // 1. Summary Row: Remaining Count & Clear Completed button
+        HorizontalLayout {
+            height: 20px;
+            alignment: space-between;
+
+            Text {
+                text: root.widget.todo_incomplete_count + " remaining · " + root.widget.todo_completed_count + " completed";
+                color: #94a3b8;
+                font-size: 11px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+
+            if root.widget.todo_completed_count > 0 : Rectangle {
+                height: 18px;
+                width: 68px;
+                border-radius: 9px;
+                background: clr-done-touch.has-hover ? #e0383877 : #ffffff16;
+                Text {
+                    text: "Clear Done";
+                    color: #ffffff;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                clr-done-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.clear-completed(root.widget.id); }
+                }
+            }
+        }
+
+        // 2. New Task Input Bar (Enter to create task + Priority & Due Date selectors)
+        Rectangle {
+            height: 28px;
+            border-radius: 8px;
+            background: #0f172a99;
+            border-width: todo-input.has-focus ? 1.5px : 1px;
+            border-color: todo-input.has-focus ? #38bdf8cc : #ffffff24;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { todo-input.focus(); }
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 4px;
+                spacing: 4px;
+                alignment: space-between;
+
+                if todo-input.text == "" && !todo-input.has-focus : Text {
+                    text: "Add a task and press Enter...";
+                    color: #ffffff60;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                todo-input := TextInput {
+                    width: parent.width - 96px;
+                    text <=> root.draft-title;
+                    color: #ffffff;
+                    selection-background-color: #0284c7;
+                    selection-foreground-color: #ffffff;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    accepted => {
+                        if (root.draft-title != "") {
+                            root.add-task(root.widget.id, root.draft-title, root.draft-priority, root.draft-due);
+                            root.draft-title = "";
+                        }
+                    }
+                }
+
+                // Draft Priority Pill
+                Rectangle {
+                    width: 34px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.draft-priority == "high"
+                        ? #ef444466
+                        : (root.draft-priority == "medium" ? #f59e0b66 : (root.draft-priority == "low" ? #38bdf866 : #ffffff16));
+                    Text {
+                        text: root.draft-priority == "high" ? "High" : (root.draft-priority == "medium" ? "Med" : (root.draft-priority == "low" ? "Low" : "Prio"));
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.draft-priority = root.draft-priority == "none"
+                                ? "low"
+                                : (root.draft-priority == "low" ? "medium" : (root.draft-priority == "medium" ? "high" : "none"));
+                        }
+                    }
+                }
+
+                // Draft Due Date Pill
+                Rectangle {
+                    width: 38px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.draft-due != "" ? #38bdf844 : #ffffff16;
+                    Text {
+                        text: root.draft-due == "" ? "Due" : (root.draft-due == "Today" ? "Today" : (root.draft-due == "Tomorrow" ? "Tmrw" : "Week"));
+                        color: #ffffff;
+                        font-size: 9px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.draft-due = root.draft-due == ""
+                                ? "Today"
+                                : (root.draft-due == "Today" ? "Tomorrow" : (root.draft-due == "Tomorrow" ? "This Week" : ""));
+                        }
+                    }
+                }
+
+                // Add Task Button
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: add-t-touch.has-hover ? #38bdf866 : #ffffff22;
+                    Text {
+                        text: "+";
+                        color: #ffffff;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    add-t-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (root.draft-title != "") {
+                                root.add-task(root.widget.id, root.draft-title, root.draft-priority, root.draft-due);
+                                root.draft-title = "";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Scrollable Task List
+        todo-flick := Flickable {
+            height: root.height - 98px;
+            viewport-width: self.width;
+            viewport-height: Math.max(self.height, root.widget.todo_tasks.length * 30px + 6px);
+            interactive: false;
+
+            TouchArea {
+                width: parent.viewport-width;
+                height: parent.viewport-height;
+                scroll-event(event) => {
+                    if (event.delta-y < 0px) {
+                        todo-flick.viewport-y = Math.max(todo-flick.height - todo-flick.viewport-height, todo-flick.viewport-y - 28px);
+                    } else if (event.delta-y > 0px) {
+                        todo-flick.viewport-y = Math.min(0px, todo-flick.viewport-y + 28px);
+                    }
+                    return accept;
+                }
+            }
+
+            if root.widget.todo_tasks.length == 0 : Text {
+                width: parent.width;
+                y: 24px;
+                text: "No tasks yet. Type above and press Enter.";
+                color: #ffffff66;
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
+
+            for task[tidx] in root.widget.todo_tasks : task-row := Rectangle {
+                x: 0px;
+                y: tidx * 30px;
+                width: parent.width;
+                height: 27px;
+                border-radius: 7px;
+                background: task.completed ? #ffffff08 : #ffffff14;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 4px;
+                    spacing: 5px;
+                    alignment: space-between;
+
+                    // Checkbox + Title / Inline Edit
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        Rectangle {
+                            width: 16px;
+                            height: 16px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            background: task.completed ? #22c55e : transparent;
+                            border-width: 1.5px;
+                            border-color: task.completed ? #22c55e : #ffffff88;
+
+                            if task.completed : Image {
+                                source: @image-url("../assets/icons/check.svg");
+                                width: 10px;
+                                height: 10px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-task(root.widget.id, task.id); }
+                            }
+                        }
+
+                        if root.editing-task-id != task.id : Rectangle {
+                            width: Math.max(40px, task-row.width - 154px);
+                            height: parent.height;
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: task.completed ? ("✓ " + task.title) : task.title;
+                                color: task.completed ? #94a3b8 : #ffffff;
+                                font-size: 12px;
+                                font-weight: task.completed ? 400 : 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.editing-task-id = task.id;
+                                    root.editing-task-title = task.title;
+                                }
+                            }
+                        }
+
+                        if root.editing-task-id == task.id : Rectangle {
+                            width: Math.max(40px, task-row.width - 154px);
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            background: #0f172aee;
+                            border-width: 1px;
+                            border-color: #38bdf8;
+                            TextInput {
+                                x: 4px;
+                                width: parent.width - 8px;
+                                height: parent.height;
+                                text <=> root.editing-task-title;
+                                color: #ffffff;
+                                selection-background-color: #0284c7;
+                                selection-foreground-color: #ffffff;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                accepted => {
+                                    if (root.editing-task-title != "") {
+                                        root.edit-task(root.widget.id, task.id, root.editing-task-title);
+                                    }
+                                    root.editing-task-id = "";
+                                }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Escape) {
+                                        root.editing-task-id = "";
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+                        }
+                    }
+
+                    // Priority badge, Due badge, Up/Down reorder, Delete
+                    HorizontalLayout {
+                        spacing: 3px;
+                        alignment: end;
+
+                        // Priority pill (click to cycle)
+                        Rectangle {
+                            width: 28px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            background: task.priority == "high"
+                                ? #ef444466
+                                : (task.priority == "medium" ? #f59e0b66 : (task.priority == "low" ? #38bdf866 : #ffffff12));
+                            Text {
+                                text: task.priority == "high" ? "High" : (task.priority == "medium" ? "Med" : (task.priority == "low" ? "Low" : "•"));
+                                color: #ffffffd8;
+                                font-size: 9px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.cycle-task-priority(root.widget.id, task.id); }
+                            }
+                        }
+
+                        // Due date pill (click to cycle)
+                        if task.due_date != "" : Rectangle {
+                            width: 36px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            background: #38bdf833;
+                            Text {
+                                text: task.due_date == "Tomorrow" ? "Tmrw" : (task.due_date == "This Week" ? "Week" : task.due_date);
+                                color: #bae6fd;
+                                font-size: 9px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.cycle-task-due-date(root.widget.id, task.id); }
+                            }
+                        }
+
+                        // Move Up
+                        Rectangle {
+                            width: 16px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            background: up-t-touch.has-hover ? #ffffff28 : transparent;
+                            Text {
+                                text: "↑";
+                                color: #ffffffaa;
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            up-t-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.reorder-task(root.widget.id, task.id, -1); }
+                            }
+                        }
+
+                        // Move Down
+                        Rectangle {
+                            width: 16px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            background: dn-t-touch.has-hover ? #ffffff28 : transparent;
+                            Text {
+                                text: "↓";
+                                color: #ffffffaa;
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            dn-t-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.reorder-task(root.widget.id, task.id, 1); }
+                            }
+                        }
+
+                        // Delete Task
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            background: del-t-touch.has-hover ? #e0383888 : transparent;
+                            Text {
+                                text: "×";
+                                color: #ffffffcc;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            del-t-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.delete-task(root.widget.id, task.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------
+// Component: WorkspaceAdjacentWidgets
+// Lazily instantiated ONLY when an adjacent workspace enters the
+// visible viewport during horizontal scrolling or cross-workspace drag.
+// -------------------------------------------------------------
+component WorkspaceAdjacentWidgets inherits Rectangle {
+    in property <[WidgetItemUi]> ws-widgets: [];
+
+    for w in root.ws-widgets : Rectangle {
+        x: w.x;
+        y: w.y;
+        width: w.w;
+        height: w.h;
+        border-radius: 22px;
+        background: #161a24cc;
+        border-width: 1px;
+        border-color: #ffffff26;
+        clip: true;
+
+        if w.widget_type == "clock" : VerticalLayout {
+            padding: 16px;
+            alignment: center;
+            Text {
+                text: w.clock_time;
+                color: #ffffff;
+                font-size: 32px;
+                font-weight: 700;
+            }
+            Text {
+                text: w.clock_date;
+                color: #cbd5e1;
+                font-size: 12px;
+            }
+        }
+
+        if w.widget_type == "image" && w.image_has_data : Image {
+            width: 100%;
+            height: 100%;
+            source: w.image_data;
+            image-fit: cover;
+        }
+
+        if w.widget_type == "sticky_notes" : VerticalLayout {
+            padding: 14px;
+            spacing: 6px;
+            Text {
+                text: w.sticky_title;
+                color: #facc15;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            Text {
+                text: w.sticky_content;
+                color: #ffffffd8;
+                font-size: 12px;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+
+        if w.widget_type == "todo_list" : VerticalLayout {
+            padding: 14px;
+            spacing: 6px;
+            Text {
+                text: "To-do List";
+                color: #38bdf8;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            Text {
+                text: w.todo_incomplete_count + " remaining · " + w.todo_completed_count + " completed";
+                color: #cbd5e1;
+                font-size: 12px;
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------
 // Main Component: LauncherWindow
 // -------------------------------------------------------------
 export component LauncherWindow inherits Window {
@@ -409,6 +1839,30 @@ export component LauncherWindow inherits Window {
     in property <[GridItem]> items: [];
     in property <[GridItem]> prev-workspace-items: [];
     in property <[GridItem]> next-workspace-items: [];
+
+    // Independent Widget Layer models (virtualized per workspace)
+    in property <[WidgetItemUi]> active-widgets: [];
+    in property <[WidgetItemUi]> prev-workspace-widgets: [];
+    in property <[WidgetItemUi]> next-workspace-widgets: [];
+    in-out property <bool> widget-picker-open: false;
+
+    // Widget Drag & Resize State
+    property <bool> is-widget-dragging: false;
+    property <bool> is-widget-resizing: false;
+    property <string> active-drag-widget-id: "";
+    property <int> active-drag-widget-index: -1;
+    property <length> widget-drag-start-mouse-x: 0px;
+    property <length> widget-drag-start-mouse-y: 0px;
+    property <length> widget-orig-x: 0px;
+    property <length> widget-orig-y: 0px;
+    property <length> widget-orig-w: 0px;
+    property <length> widget-orig-h: 0px;
+    property <length> widget-preview-x: 0px;
+    property <length> widget-preview-y: 0px;
+    property <length> widget-preview-w: 0px;
+    property <length> widget-preview-h: 0px;
+    property <int> widget-drag-ws-delta: 0;
+    property <int> widget-edge-dir: 0;
 
     // Workspaces state
     in property <[WorkspaceItem]> workspaces: [];
@@ -506,6 +1960,48 @@ export component LauncherWindow inherits Window {
     callback delete-workspace(string);
     callback move-app-to-workspace(string, int, int);
 
+    // Widget System Callbacks
+    callback add-widget(string, int, int); // (widget_type, screen_w, screen_h)
+    callback remove-widget(string);
+    callback move-widget(string, int, int, int, int); // (widget_id, x, y, screen_w, screen_h)
+    callback resize-widget(string, int, int, int, int); // (widget_id, w, h, screen_w, screen_h)
+    callback move-widget-to-workspace(string, int, int, int, int, int); // (widget_id, target_ws_idx, x, y, screen_w, screen_h)
+
+    // Clock & Date Widget Callbacks
+    callback widget-clock-toggle-24h(string);
+    callback widget-clock-toggle-seconds(string);
+    callback widget-clock-toggle-weekday(string);
+    callback widget-clock-cycle-date-format(string);
+
+    // Image Widget Callbacks
+    callback widget-image-pick(string, bool);
+    callback widget-image-remove-current(string);
+    callback widget-image-step(string, int);
+    callback widget-image-set-mode(string, string);
+    callback widget-image-toggle-slideshow(string);
+    callback widget-image-cycle-interval(string);
+
+    // Sticky Notes Widget Callbacks
+    callback widget-sticky-add-note(string);
+    callback widget-sticky-delete-note(string, int);
+    callback widget-sticky-select-note(string, int);
+    callback widget-sticky-update-note(string, string, string, bool);
+    callback widget-sticky-set-color(string, string);
+    callback widget-sticky-set-format-mode(string, string);
+    callback widget-sticky-add-check(string, string);
+    callback widget-sticky-toggle-check(string, string);
+    callback widget-sticky-delete-check(string, string);
+
+    // To-do List Widget Callbacks
+    callback widget-todo-add-task(string, string, string, string);
+    callback widget-todo-toggle-task(string, string);
+    callback widget-todo-edit-task(string, string, string);
+    callback widget-todo-delete-task(string, string);
+    callback widget-todo-reorder-task(string, string, int);
+    callback widget-todo-cycle-priority(string, string);
+    callback widget-todo-cycle-due-date(string, string);
+    callback widget-todo-clear-completed(string);
+
     // iPadOS-proportioned layout metrics
     property <length> icon-size: 88px;
     property <length> cell-width: 128px;
@@ -526,7 +2022,12 @@ export component LauncherWindow inherits Window {
     key-handler := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                // 0. Cancel workspace deletion dialog if open
+                // 0a. Cancel Add Widget picker if open
+                if (root.widget-picker-open) {
+                    root.widget-picker-open = false;
+                    return accept;
+                }
+                // 0b. Cancel workspace deletion dialog if open
                 if (root.confirm-delete-workspace-open) {
                     root.confirm-delete-workspace-open = false;
                     return accept;
@@ -626,6 +2127,28 @@ export component LauncherWindow inherits Window {
                 let target-ws = root.active-workspace-index + next-delta;
                 if (target-ws >= 0 && target-ws < root.workspace-count && next-delta >= -1 && next-delta <= 1) {
                     root.drag-workspace-delta = next-delta;
+                    if (next-delta == 1) {
+                        if (root.workspace-offset-x > -2px) {
+                            root.workspace-offset-x = -2px;
+                        }
+                        root.ws-snap-target-dir = 2;
+                        ws-snap-timer.running = true;
+                    } else if (next-delta == -1) {
+                        if (root.workspace-offset-x < 2px) {
+                            root.workspace-offset-x = 2px;
+                        }
+                        root.ws-snap-target-dir = -2;
+                        ws-snap-timer.running = true;
+                    } else {
+                        root.ws-snap-target-dir = 0;
+                        ws-snap-timer.running = true;
+                    }
+                }
+            } else if (root.is-widget-dragging && root.widget-edge-dir != 0) {
+                let next-delta = root.widget-drag-ws-delta + root.widget-edge-dir;
+                let target-ws = root.active-workspace-index + next-delta;
+                if (target-ws >= 0 && target-ws < root.workspace-count && next-delta >= -1 && next-delta <= 1) {
+                    root.widget-drag-ws-delta = next-delta;
                     if (next-delta == 1) {
                         if (root.workspace-offset-x > -2px) {
                             root.workspace-offset-x = -2px;
@@ -1245,8 +2768,349 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // Subtle Edge Glow Indicators when dragging an app near left/right screen boundary
-    if root.is-dragging && root.edge-drag-dir == -1 : Rectangle {
+    // =========================================================
+    // Independent Widget Layer (Separate from Application Grid)
+    // =========================================================
+
+    // 1. Virtualized Adjacent Workspace Widgets: Previous Page (Left)
+    if (root.workspace-offset-x > 1px || root.widget-drag-ws-delta < 0) && root.active-workspace-index > 0 : WorkspaceAdjacentWidgets {
+        x: root.workspace-offset-x - root.width;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        ws-widgets: root.prev-workspace-widgets;
+    }
+
+    // 2. Virtualized Adjacent Workspace Widgets: Next Page (Right)
+    if (root.workspace-offset-x < -1px || root.widget-drag-ws-delta > 0) && root.active-workspace-index < root.workspace-count - 1 : WorkspaceAdjacentWidgets {
+        x: root.workspace-offset-x + root.width;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        ws-widgets: root.next-workspace-widgets;
+    }
+
+    // 3. Visual Snapped Placement Indicator while Moving or Resizing a Widget
+    if root.is-widget-dragging || root.is-widget-resizing : Rectangle {
+        x: Math.round(root.widget-preview-x / 24px) * 24px;
+        y: Math.round(root.widget-preview-y / 24px) * 24px;
+        width: Math.round(root.widget-preview-w / 24px) * 24px;
+        height: Math.round(root.widget-preview-h / 24px) * 24px;
+        border-radius: 22px;
+        background: #38bdf81c;
+        border-width: 2px;
+        border-color: #38bdf8cc;
+    }
+
+    // 4. Active Workspace Widgets
+    for w[widx] in root.active-widgets : Rectangle {
+        property <bool> is-this-dragging: root.is-widget-dragging && root.active-drag-widget-id == w.id;
+        property <bool> is-this-resizing: root.is-widget-resizing && root.active-drag-widget-id == w.id;
+
+        x: self.is-this-dragging ? root.widget-preview-x : (root.workspace-offset-x + w.x);
+        y: self.is-this-dragging ? root.widget-preview-y : w.y;
+        width: self.is-this-resizing ? root.widget-preview-w : w.w;
+        height: self.is-this-resizing ? root.widget-preview-h : w.h;
+        border-radius: 22px;
+        clip: true;
+
+        // Translucent frosted surface (tinted for Sticky Notes colors)
+        background: w.widget_type == "sticky_notes"
+            ? (w.sticky_color == "blue" ? #152b3de0
+                : (w.sticky_color == "green" ? #142e24e0
+                : (w.sticky_color == "pink" ? #351829e0
+                : (w.sticky_color == "purple" ? #261a3ae0
+                : (w.sticky_color == "slate" ? #1a1f2be0 : #332a14e0)))))
+            : #151923d8;
+        border-width: (self.is-this-dragging || self.is-this-resizing) ? 2px : 1px;
+        border-color: (self.is-this-dragging || self.is-this-resizing) ? #38bdf8ee : #ffffff2c;
+        opacity: self.is-this-dragging ? 0.90 : 1.0;
+
+        // Absorb clicks/wheel inside widget surface so they never leak to desktop background
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => {
+                if (root.workspace-renaming) {
+                    root.workspace-edit-name = root.active-workspace-name;
+                    root.workspace-renaming = false;
+                }
+            }
+            scroll-event(event) => {
+                return accept;
+            }
+        }
+
+        // Top Widget Header Bar (Drag Handle + Title + Remove Button)
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 28px;
+            background: header-drag-touch.has-hover ? #ffffff12 : #ffffff06;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("../assets/icons/grip-vertical.svg");
+                        width: 11px;
+                        height: 11px;
+                        y: (parent.height - self.height) / 2;
+                        opacity: 0.65;
+                    }
+
+                    Text {
+                        text: w.widget_type == "clock"
+                            ? "Clock & Date"
+                            : (w.widget_type == "sticky_notes"
+                                ? "Sticky Notes"
+                                : (w.widget_type == "todo_list" ? "To-do List" : "Image"));
+                        color: #ffffffc8;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Drag Sensor on Header Bar
+            header-drag-touch := TouchArea {
+                width: parent.width - 32px;
+                height: parent.height;
+                mouse-cursor: move;
+
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left) {
+                        if (event.kind == PointerEventKind.down) {
+                            root.active-drag-widget-id = w.id;
+                            root.active-drag-widget-index = widx;
+                            root.widget-orig-x = w.x;
+                            root.widget-orig-y = w.y;
+                            root.widget-orig-w = w.w;
+                            root.widget-orig-h = w.h;
+                            root.widget-preview-x = w.x;
+                            root.widget-preview-y = w.y;
+                            root.widget-preview-w = w.w;
+                            root.widget-preview-h = w.h;
+                            root.widget-drag-start-mouse-x = self.mouse-x;
+                            root.widget-drag-start-mouse-y = self.mouse-y;
+                            root.widget-drag-ws-delta = 0;
+                            root.widget-edge-dir = 0;
+                            root.is-widget-dragging = true;
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            edge-switch-timer.running = false;
+                            root.widget-edge-dir = 0;
+                            if (root.is-widget-dragging) {
+                                root.is-widget-dragging = false;
+                                let final-x = Math.round(root.widget-preview-x / 1px);
+                                let final-y = Math.round(root.widget-preview-y / 1px);
+                                let scr-w = Math.round(root.width / 1px);
+                                let scr-h = Math.round(root.height / 1px);
+                                if (root.widget-drag-ws-delta != 0) {
+                                    let target-ws = root.active-workspace-index + root.widget-drag-ws-delta;
+                                    root.widget-drag-ws-delta = 0;
+                                    root.workspace-offset-x = 0px;
+                                    ws-snap-timer.running = false;
+                                    if (target-ws >= 0 && target-ws < root.workspace-count) {
+                                        root.move-widget-to-workspace(w.id, target-ws, final-x, final-y, scr-w, scr-h);
+                                    }
+                                } else {
+                                    root.move-widget(w.id, final-x, final-y, scr-w, scr-h);
+                                }
+                                root.active-drag-widget-id = "";
+                            }
+                        }
+                    }
+                }
+
+                moved => {
+                    if (root.is-widget-dragging && root.active-drag-widget-id == w.id) {
+                        let dx = self.mouse-x - root.widget-drag-start-mouse-x;
+                        let dy = self.mouse-y - root.widget-drag-start-mouse-y;
+                        let next-x = Math.max(48px, Math.min(root.width - w.w - 48px, root.widget-preview-x + dx));
+                        let next-y = Math.max(72px, Math.min(root.height - w.h - 64px, root.widget-preview-y + dy));
+                        root.widget-preview-x = next-x;
+                        root.widget-preview-y = next-y;
+
+                        let abs-cursor-x = next-x + self.mouse-x;
+                        if (abs-cursor-x < 54px && (root.active-workspace-index + root.widget-drag-ws-delta) > 0 && root.widget-drag-ws-delta > -1) {
+                            if (root.widget-edge-dir != -1) {
+                                root.widget-edge-dir = -1;
+                                edge-switch-timer.running = true;
+                            }
+                        } else if (abs-cursor-x > root.width - 54px && (root.active-workspace-index + root.widget-drag-ws-delta) < (root.workspace-count - 1) && root.widget-drag-ws-delta < 1) {
+                            if (root.widget-edge-dir != 1) {
+                                root.widget-edge-dir = 1;
+                                edge-switch-timer.running = true;
+                            }
+                        } else {
+                            root.widget-edge-dir = 0;
+                            edge-switch-timer.running = false;
+                        }
+                    }
+                }
+            }
+
+            // Remove Widget Button (Removes launcher instance only; never deletes external files)
+            Rectangle {
+                x: parent.width - 26px;
+                y: 4px;
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: rm-w-touch.has-hover ? #e03838cc : #ffffff14;
+
+                Image {
+                    source: @image-url("../assets/icons/x.svg");
+                    width: 10px;
+                    height: 10px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                rm-w-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.remove-widget(w.id); }
+                }
+            }
+        }
+
+        // Widget Content Body (Dispatched to Modular Widget Components)
+        Rectangle {
+            x: 0px;
+            y: 28px;
+            width: parent.width;
+            height: parent.height - 28px;
+
+            if w.widget_type == "clock" : ClockWidgetCard {
+                width: 100%;
+                height: 100%;
+                widget: w;
+                toggle-24h(id) => { root.widget-clock-toggle-24h(id); }
+                toggle-seconds(id) => { root.widget-clock-toggle-seconds(id); }
+                toggle-weekday(id) => { root.widget-clock-toggle-weekday(id); }
+                cycle-date-format(id) => { root.widget-clock-cycle-date-format(id); }
+            }
+
+            if w.widget_type == "image" : ImageWidgetCard {
+                width: 100%;
+                height: 100%;
+                widget: w;
+                pick-image(id, append) => { root.widget-image-pick(id, append); }
+                remove-current-image(id) => { root.widget-image-remove-current(id); }
+                step-image(id, delta) => { root.widget-image-step(id, delta); }
+                set-display-mode(id, mode) => { root.widget-image-set-mode(id, mode); }
+                toggle-slideshow(id) => { root.widget-image-toggle-slideshow(id); }
+                cycle-slideshow-interval(id) => { root.widget-image-cycle-interval(id); }
+            }
+
+            if w.widget_type == "sticky_notes" : StickyNotesWidgetCard {
+                width: 100%;
+                height: 100%;
+                widget: w;
+                add-note(id) => { root.widget-sticky-add-note(id); }
+                delete-note(id, idx) => { root.widget-sticky-delete-note(id, idx); }
+                select-note(id, idx) => { root.widget-sticky-select-note(id, idx); }
+                update-note(id, title, content, save-now) => { root.widget-sticky-update-note(id, title, content, save-now); }
+                set-color(id, col) => { root.widget-sticky-set-color(id, col); }
+                set-format-mode(id, mode) => { root.widget-sticky-set-format-mode(id, mode); }
+                add-checklist-item(id, text) => { root.widget-sticky-add-check(id, text); }
+                toggle-checklist-item(id, cid) => { root.widget-sticky-toggle-check(id, cid); }
+                delete-checklist-item(id, cid) => { root.widget-sticky-delete-check(id, cid); }
+            }
+
+            if w.widget_type == "todo_list" : TodoListWidgetCard {
+                width: 100%;
+                height: 100%;
+                widget: w;
+                add-task(id, title, prio, due) => { root.widget-todo-add-task(id, title, prio, due); }
+                toggle-task(id, tid) => { root.widget-todo-toggle-task(id, tid); }
+                edit-task(id, tid, title) => { root.widget-todo-edit-task(id, tid, title); }
+                delete-task(id, tid) => { root.widget-todo-delete-task(id, tid); }
+                reorder-task(id, tid, dir) => { root.widget-todo-reorder-task(id, tid, dir); }
+                cycle-task-priority(id, tid) => { root.widget-todo-cycle-priority(id, tid); }
+                cycle-task-due-date(id, tid) => { root.widget-todo-cycle-due-date(id, tid); }
+                clear-completed(id) => { root.widget-todo-clear-completed(id); }
+            }
+        }
+
+        // Bottom-Right Resize Handle
+        Rectangle {
+            x: parent.width - 20px;
+            y: parent.height - 20px;
+            width: 20px;
+            height: 20px;
+            border-radius: 6px;
+            background: resize-touch.has-hover ? #ffffff28 : transparent;
+
+            // Diagonal resize grip indicator lines
+            Rectangle {
+                x: 10px;
+                y: 14px;
+                width: 6px;
+                height: 1.5px;
+                background: #ffffff88;
+            }
+            Rectangle {
+                x: 14px;
+                y: 10px;
+                width: 1.5px;
+                height: 6px;
+                background: #ffffff88;
+            }
+
+            resize-touch := TouchArea {
+                mouse-cursor: nwse-resize;
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left) {
+                        if (event.kind == PointerEventKind.down) {
+                            root.active-drag-widget-id = w.id;
+                            root.active-drag-widget-index = widx;
+                            root.widget-orig-x = w.x;
+                            root.widget-orig-y = w.y;
+                            root.widget-orig-w = w.w;
+                            root.widget-orig-h = w.h;
+                            root.widget-preview-x = w.x;
+                            root.widget-preview-y = w.y;
+                            root.widget-preview-w = w.w;
+                            root.widget-preview-h = w.h;
+                            root.widget-drag-start-mouse-x = self.mouse-x;
+                            root.widget-drag-start-mouse-y = self.mouse-y;
+                            root.is-widget-resizing = true;
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            if (root.is-widget-resizing) {
+                                root.is-widget-resizing = false;
+                                let final-w = Math.round(root.widget-preview-w / 1px);
+                                let final-h = Math.round(root.widget-preview-h / 1px);
+                                let scr-w = Math.round(root.width / 1px);
+                                let scr-h = Math.round(root.height / 1px);
+                                root.resize-widget(w.id, final-w, final-h, scr-w, scr-h);
+                                root.active-drag-widget-id = "";
+                            }
+                        }
+                    }
+                }
+                moved => {
+                    if (root.is-widget-resizing && root.active-drag-widget-id == w.id) {
+                        let dx = self.mouse-x - root.widget-drag-start-mouse-x;
+                        let dy = self.mouse-y - root.widget-drag-start-mouse-y;
+                        root.widget-preview-w = Math.max(w.min_w, Math.min(w.max_w, root.widget-preview-w + dx));
+                        root.widget-preview-h = Math.max(w.min_h, Math.min(w.max_h, root.widget-preview-h + dy));
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle Edge Glow Indicators when dragging an app or widget near left/right screen boundary
+    if (root.is-dragging && root.edge-drag-dir == -1) || (root.is-widget-dragging && root.widget-edge-dir == -1) : Rectangle {
         x: 0px;
         y: 80px;
         width: 8px;
@@ -1254,7 +3118,7 @@ export component LauncherWindow inherits Window {
         border-radius: 4px;
         background: #38bdf8aa;
     }
-    if root.is-dragging && root.edge-drag-dir == 1 : Rectangle {
+    if (root.is-dragging && root.edge-drag-dir == 1) || (root.is-widget-dragging && root.widget-edge-dir == 1) : Rectangle {
         x: root.width - 8px;
         y: 80px;
         width: 8px;
@@ -1329,7 +3193,7 @@ export component LauncherWindow inherits Window {
         x: (root.width - self.width) / 2;
         y: root.navbar-hidden ? -60px : 18px;
         opacity: root.navbar-hidden ? 0.0 : 1.0;
-        width: root.workspace-renaming ? 710px : (root.workspace-count > 1 ? 668px : 636px);
+        width: root.workspace-renaming ? 824px : (root.workspace-count > 1 ? 782px : 750px);
         height: 40px;
         border-radius: 20px;
         background: #14161c78;
@@ -1575,6 +3439,22 @@ export component LauncherWindow inherits Window {
                 }
             }
 
+            // Add Widget Button
+            PillButton {
+                icon: @image-url("../assets/icons/plus.svg");
+                text: "Add Widget";
+                active: root.widget-picker-open;
+                icon-size: 14px;
+                btn-height: 32px;
+                clicked => {
+                    if (root.workspace-renaming) {
+                        root.workspace-edit-name = root.active-workspace-name;
+                        root.workspace-renaming = false;
+                    }
+                    root.widget-picker-open = !root.widget-picker-open;
+                }
+            }
+
             // New Workspace Button
             PillButton {
                 icon: @image-url("../assets/icons/layout-grid-plus.svg");
@@ -1682,6 +3562,370 @@ export component LauncherWindow inherits Window {
                 mouse-cursor: pointer;
                 clicked => {
                     root.navbar-hidden = false;
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Add Widget Gallery Modal (4 MVP Widgets with Live Previews)
+    // ---------------------------------------------------------
+    if root.widget-picker-open : Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #00000055;
+
+        // Backdrop click dismisses Add Widget modal
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => {
+                root.widget-picker-open = false;
+            }
+        }
+
+        Rectangle {
+            width: 580px;
+            height: 440px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 28px;
+            background: #181b24f2;
+            border-width: 1.5px;
+            border-color: #ffffff38;
+            clip: true;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            VerticalLayout {
+                padding-top: 22px;
+                padding-bottom: 22px;
+                padding-left: 26px;
+                padding-right: 26px;
+                spacing: 16px;
+
+                // Modal Header
+                HorizontalLayout {
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: "Add Widget to " + root.active-workspace-name;
+                            color: #ffffff;
+                            font-size: 20px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "Select a widget to place on the current workspace home screen.";
+                            color: #94a3b8;
+                            font-size: 12px;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+                        border-radius: 15px;
+                        background: close-wp-touch.has-hover ? #ffffff3c : #ffffff1f;
+                        border-width: 1px;
+                        border-color: #ffffff28;
+
+                        Image {
+                            source: @image-url("../assets/icons/x.svg");
+                            width: 14px;
+                            height: 14px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        close-wp-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.widget-picker-open = false; }
+                        }
+                    }
+                }
+
+                // 2x2 Grid of the 4 MVP Widgets
+                VerticalLayout {
+                    spacing: 14px;
+
+                    // Row 1: Clock & Date | Sticky Notes
+                    HorizontalLayout {
+                        spacing: 14px;
+
+                        // 1. Clock & Date Card
+                        Rectangle {
+                            width: 257px;
+                            height: 156px;
+                            border-radius: 18px;
+                            background: wp-clock-touch.has-hover ? #ffffff1e : #ffffff10;
+                            border-width: 1px;
+                            border-color: wp-clock-touch.has-hover ? #38bdf8aa : #ffffff24;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                alignment: space-between;
+
+                                // Mini Preview
+                                Rectangle {
+                                    height: 68px;
+                                    border-radius: 12px;
+                                    background: #0f172a99;
+                                    border-width: 1px;
+                                    border-color: #ffffff1a;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        alignment: center;
+                                        Text {
+                                            text: "10:42 AM";
+                                            color: #ffffff;
+                                            font-size: 20px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                        }
+                                        Text {
+                                            text: "Wednesday · November 4";
+                                            color: #38bdf8;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: "Clock & Date";
+                                        color: #ffffff;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: "Local time, 12h/24h, seconds & date format.";
+                                        color: #cbd5e1;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            wp-clock-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.widget-picker-open = false;
+                                    root.add-widget("clock", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                                }
+                            }
+                        }
+
+                        // 2. Sticky Notes Card
+                        Rectangle {
+                            width: 257px;
+                            height: 156px;
+                            border-radius: 18px;
+                            background: wp-sticky-touch.has-hover ? #ffffff1e : #ffffff10;
+                            border-width: 1px;
+                            border-color: wp-sticky-touch.has-hover ? #facc15aa : #ffffff24;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                alignment: space-between;
+
+                                // Mini Preview
+                                Rectangle {
+                                    height: 68px;
+                                    border-radius: 12px;
+                                    background: #332a14cc;
+                                    border-width: 1px;
+                                    border-color: #facc1544;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        alignment: center;
+                                        Text {
+                                            text: "• Project ideas & quick notes";
+                                            color: #fef08a;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "☑ Multi-note tabs & autosave";
+                                            color: #ffffffcc;
+                                            font-size: 10px;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: "Sticky Notes";
+                                        color: #ffffff;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: "Multiple notes, colors, bullets & checklists.";
+                                        color: #cbd5e1;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            wp-sticky-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.widget-picker-open = false;
+                                    root.add-widget("sticky_notes", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 2: To-do List | Image Widget
+                    HorizontalLayout {
+                        spacing: 14px;
+
+                        // 3. To-do List Card
+                        Rectangle {
+                            width: 257px;
+                            height: 156px;
+                            border-radius: 18px;
+                            background: wp-todo-touch.has-hover ? #ffffff1e : #ffffff10;
+                            border-width: 1px;
+                            border-color: wp-todo-touch.has-hover ? #22c55eaa : #ffffff24;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                alignment: space-between;
+
+                                // Mini Preview
+                                Rectangle {
+                                    height: 68px;
+                                    border-radius: 12px;
+                                    background: #0f172a99;
+                                    border-width: 1px;
+                                    border-color: #ffffff1a;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 3px;
+                                        alignment: center;
+                                        Text {
+                                            text: "☐ Review design specs   [High]";
+                                            color: #ffffff;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "☑ Ship release build     [Today]";
+                                            color: #86efac;
+                                            font-size: 10px;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: "To-do List";
+                                        color: #ffffff;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: "Tasks, priorities, due dates & reordering.";
+                                        color: #cbd5e1;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            wp-todo-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.widget-picker-open = false;
+                                    root.add-widget("todo_list", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                                }
+                            }
+                        }
+
+                        // 4. Image Widget Card
+                        Rectangle {
+                            width: 257px;
+                            height: 156px;
+                            border-radius: 18px;
+                            background: wp-img-touch.has-hover ? #ffffff1e : #ffffff10;
+                            border-width: 1px;
+                            border-color: wp-img-touch.has-hover ? #c084fcaa : #ffffff24;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                alignment: space-between;
+
+                                // Mini Preview
+                                Rectangle {
+                                    height: 68px;
+                                    border-radius: 12px;
+                                    background: #1e1b4b99;
+                                    border-width: 1px;
+                                    border-color: #c084fc44;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        alignment: center;
+                                        Text {
+                                            text: "Cover · Contain · Stretch";
+                                            color: #e9d5ff;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                        }
+                                        Text {
+                                            text: "Photo Frame & Slideshow";
+                                            color: #ffffffb8;
+                                            font-size: 10px;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: "Image";
+                                        color: #ffffff;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: "Display photos with fit modes & slideshow.";
+                                        color: #cbd5e1;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            wp-img-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.widget-picker-open = false;
+                                    root.add-widget("image", Math.round(root.width / 1px), Math.round(root.height / 1px));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

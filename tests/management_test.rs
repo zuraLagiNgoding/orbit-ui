@@ -208,7 +208,7 @@ fn test_workspaces_management_and_persistence() {
         serde_json::from_str(legacy_json).expect("legacy v2 json should deserialize");
     cfg.post_deserialize();
 
-    assert_eq!(cfg.version, 3);
+    assert_eq!(cfg.version, 4);
     assert_eq!(cfg.workspaces.len(), 1);
     assert_eq!(cfg.workspaces[0].name, "Home");
     assert_eq!(cfg.active_workspace_index(), 0);
@@ -625,4 +625,506 @@ fn test_progressive_application_discovery_and_deduplication() {
         assert!(dialog.SetFolder(&folder_item).is_ok());
     }
 }
+
+#[test]
+fn test_widget_system_foundation_and_persistence() {
+    use grid_launcher::config::LauncherConfig;
+    use grid_launcher::widgets::{WIDGET_GRID_SNAP, WIDGET_REGISTRY, WidgetType};
+
+    // Verify widget registry catalog contains all 4 required MVP widgets
+    assert_eq!(WIDGET_REGISTRY.len(), 4);
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+
+    // 1. Add all four widget types
+    let clock_id = cfg.add_widget(WidgetType::Clock, 1920, 1080);
+    let sticky_id = cfg.add_widget(WidgetType::StickyNotes, 1920, 1080);
+    let todo_id = cfg.add_widget(WidgetType::TodoList, 1920, 1080);
+    let image_id = cfg.add_widget(WidgetType::Image, 1920, 1080);
+
+    // 2. Add multiple instances of the same widget type
+    let second_sticky_id = cfg.add_widget(WidgetType::StickyNotes, 1920, 1080);
+    assert_ne!(sticky_id, second_sticky_id);
+    assert_eq!(cfg.widgets.len(), 5);
+
+    // Verify all initial positions are snapped to the 24px grid and do not overlap
+    let widgets = &cfg.widgets;
+    for i in 0..widgets.len() {
+        assert_eq!(widgets[i].x % WIDGET_GRID_SNAP, 0);
+        assert_eq!(widgets[i].y % WIDGET_GRID_SNAP, 0);
+        for j in (i + 1)..widgets.len() {
+            let a = &widgets[i];
+            let b = &widgets[j];
+            let overlaps = a.x < b.x + b.width
+                && a.x + a.width > b.x
+                && a.y < b.y + b.height
+                && a.y + a.height > b.y;
+            assert!(!overlaps, "Widgets {} and {} must not overlap", a.id, b.id);
+        }
+    }
+
+    // 3. Move widget with grid snapping & overlap prevention
+    assert!(cfg.move_widget(&clock_id, 130, 155, 1920, 1080));
+    let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
+    assert_eq!(clock_w.x % WIDGET_GRID_SNAP, 0);
+    assert_eq!(clock_w.y % WIDGET_GRID_SNAP, 0);
+
+    // Attempt to move sticky widget onto the exact same coordinates as clock_w -> solver must prevent overlap
+    let target_x = clock_w.x;
+    let target_y = clock_w.y;
+    assert!(cfg.move_widget(&sticky_id, target_x, target_y, 1920, 1080));
+    let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
+    let sticky_w = cfg.widgets.iter().find(|w| w.id == sticky_id).unwrap();
+    let overlaps = clock_w.x < sticky_w.x + sticky_w.width
+        && clock_w.x + clock_w.width > sticky_w.x
+        && clock_w.y < sticky_w.y + sticky_w.height
+        && clock_w.y + clock_w.height > sticky_w.y;
+    assert!(!overlaps, "Moving a widget onto another widget must resolve without overlap");
+
+    // 4. Resize widget within min/max constraints
+    // Clock min is 216x144, max is 480x288
+    assert!(cfg.resize_widget(&clock_id, 50, 50, 1920, 1080));
+    let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
+    assert_eq!(clock_w.width, 216);
+    assert_eq!(clock_w.height, 144);
+
+    assert!(cfg.resize_widget(&clock_id, 999, 999, 1920, 1080));
+    let clock_w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
+    assert_eq!(clock_w.width, 528);
+    assert_eq!(clock_w.height, 336);
+
+    // 5. Remove widget
+    assert!(cfg.remove_widget(&second_sticky_id));
+    assert_eq!(cfg.widgets.len(), 4);
+
+    // 6. Persistence across serialize / deserialize
+    let json = serde_json::to_string_pretty(&cfg).expect("should serialize");
+    let mut restored: LauncherConfig = serde_json::from_str(&json).expect("should deserialize");
+    restored.post_deserialize();
+    assert_eq!(restored.widgets.len(), 4);
+    assert!(restored.widgets.iter().any(|w| w.id == clock_id));
+    assert!(restored.widgets.iter().any(|w| w.id == sticky_id));
+    assert!(restored.widgets.iter().any(|w| w.id == todo_id));
+    assert!(restored.widgets.iter().any(|w| w.id == image_id));
+}
+
+#[test]
+fn test_image_widget_modes_slideshow_and_safe_removal() {
+    use grid_launcher::apps::IconData;
+    use grid_launcher::config::LauncherConfig;
+    use grid_launcher::widgets::{WidgetType, load_widget_image_data};
+
+    // Create two temporary PNG files on disk to verify image loading and safe non-destructive removal
+    let temp_dir = std::env::temp_dir().join("grid_launcher_widget_image_test");
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let img_path_1 = temp_dir.join("sample_1.png");
+    let img_path_2 = temp_dir.join("sample_2.png");
+
+    let icon_data = IconData {
+        width: 16,
+        height: 16,
+        rgba: vec![255u8; 16 * 16 * 4],
+    };
+    assert!(grid_launcher::cache::write_png(&img_path_1, &icon_data).is_ok());
+    assert!(grid_launcher::cache::write_png(&img_path_2, &icon_data).is_ok());
+
+    // Verify load_widget_image_data decodes the PNG cleanly
+    let decoded = load_widget_image_data(&img_path_1).expect("should decode PNG");
+    assert_eq!(decoded.width, 16);
+    assert_eq!(decoded.height, 16);
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+    let img_widget_id = cfg.add_widget(WidgetType::Image, 1920, 1080);
+
+    // 1. Set images (replace) and append images
+    let p1 = img_path_1.to_string_lossy().to_string();
+    let p2 = img_path_2.to_string_lossy().to_string();
+    assert!(cfg.set_widget_images(&img_widget_id, vec![p1.clone()], false));
+    assert!(cfg.set_widget_images(&img_widget_id, vec![p2.clone()], true));
+
+    let w = cfg.widgets.iter().find(|w| w.id == img_widget_id).unwrap();
+    assert_eq!(w.image_config.images.len(), 2);
+    assert_eq!(w.image_config.active_index, 1);
+
+    // 2. Switch display modes: cover -> contain -> stretch -> cover
+    assert_eq!(w.image_config.display_mode, "cover");
+    assert!(cfg.set_widget_image_display_mode(&img_widget_id, "contain"));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .display_mode,
+        "contain"
+    );
+    assert!(cfg.set_widget_image_display_mode(&img_widget_id, "stretch"));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .display_mode,
+        "stretch"
+    );
+    assert!(cfg.set_widget_image_display_mode(&img_widget_id, "cover"));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .display_mode,
+        "cover"
+    );
+
+    // 3. Toggle slideshow and cycle interval (10 -> 30 -> 60 -> 5)
+    assert!(cfg.toggle_widget_slideshow(&img_widget_id));
+    assert!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .slideshow_enabled
+    );
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .slideshow_interval_secs,
+        10
+    );
+    assert!(cfg.cycle_widget_slideshow_interval(&img_widget_id));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .slideshow_interval_secs,
+        30
+    );
+
+    // 4. Manual Next / Prev step
+    assert!(cfg.step_widget_image(&img_widget_id, 1));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .active_index,
+        0
+    );
+    assert!(cfg.step_widget_image(&img_widget_id, -1));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == img_widget_id)
+            .unwrap()
+            .image_config
+            .active_index,
+        1
+    );
+
+    // 5. Handle missing image file gracefully
+    let missing_path = temp_dir.join("does_not_exist_999.png");
+    assert!(load_widget_image_data(&missing_path).is_none());
+
+    // 6. Remove current image and remove widget -> original files on disk MUST STILL EXIST
+    assert!(cfg.set_widget_images(&img_widget_id, vec![p1.clone(), p2.clone()], false));
+    assert!(cfg.remove_widget_current_image(&img_widget_id));
+    assert!(cfg.remove_widget(&img_widget_id));
+    assert!(img_path_1.exists(), "Original user image file 1 must NEVER be deleted");
+    assert!(img_path_2.exists(), "Original user image file 2 must NEVER be deleted");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_sticky_notes_widget_crud_formatting_and_persistence() {
+    use grid_launcher::config::LauncherConfig;
+    use grid_launcher::widgets::WidgetType;
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+
+    let w_id = cfg.add_widget(WidgetType::StickyNotes, 1920, 1080);
+
+    // 1. Update default note title and content
+    assert!(cfg.update_sticky_note_content(
+        &w_id,
+        "Sprint Goals",
+        "Ship native desktop widgets MVP",
+        true
+    ));
+
+    // 2. Create a second note tab inside the same widget
+    let note2_id = cfg
+        .add_sticky_note(&w_id)
+        .expect("should create second note tab");
+    let w = cfg.widgets.iter().find(|w| w.id == w_id).unwrap();
+    assert_eq!(w.sticky_config.notes.len(), 2);
+    assert_eq!(w.sticky_config.active_note_index, 1);
+    assert_eq!(w.sticky_config.notes[1].id, note2_id);
+
+    // 3. Change note color & formatting mode
+    assert!(cfg.set_sticky_note_color(&w_id, "blue"));
+    assert!(cfg.set_sticky_note_format_mode(&w_id, "checklist"));
+    let w = cfg.widgets.iter().find(|w| w.id == w_id).unwrap();
+    let active_note = &w.sticky_config.notes[w.sticky_config.active_note_index];
+    assert_eq!(active_note.color, "blue");
+    assert_eq!(active_note.format_mode, "checklist");
+
+    // 4. Add, toggle, and delete checklist items
+    assert!(cfg.add_sticky_checklist_item(&w_id, "Write unit tests"));
+    assert!(cfg.add_sticky_checklist_item(&w_id, "Verify release build"));
+    let chk_id = cfg
+        .widgets
+        .iter()
+        .find(|w| w.id == w_id)
+        .unwrap()
+        .sticky_config
+        .notes[1]
+        .checklist[0]
+        .id
+        .clone();
+    assert!(cfg.toggle_sticky_checklist_item(&w_id, &chk_id));
+    assert!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == w_id)
+            .unwrap()
+            .sticky_config
+            .notes[1]
+            .checklist[0]
+            .checked
+    );
+    assert!(cfg.delete_sticky_checklist_item(&w_id, &chk_id));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == w_id)
+            .unwrap()
+            .sticky_config
+            .notes[1]
+            .checklist
+            .len(),
+        1
+    );
+
+    // 5. Persistence across reload
+    let json = serde_json::to_string(&cfg).expect("serialize");
+    let mut restored: LauncherConfig = serde_json::from_str(&json).expect("deserialize");
+    restored.post_deserialize();
+    let rw = restored.widgets.iter().find(|w| w.id == w_id).unwrap();
+    assert_eq!(rw.sticky_config.notes.len(), 2);
+    assert_eq!(rw.sticky_config.notes[0].title, "Sprint Goals");
+    assert_eq!(
+        rw.sticky_config.notes[0].content,
+        "Ship native desktop widgets MVP"
+    );
+
+    // 6. Delete note tabs
+    assert!(restored.delete_sticky_note(&w_id, 1));
+    assert_eq!(
+        restored
+            .widgets
+            .iter()
+            .find(|w| w.id == w_id)
+            .unwrap()
+            .sticky_config
+            .notes
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn test_clock_and_date_widget_formats_and_accuracy() {
+    use grid_launcher::config::LauncherConfig;
+    use grid_launcher::widgets::{ClockWidgetConfig, WidgetType, format_system_time};
+
+    // Verify deterministic formatting for 24h and 12h modes
+    let cfg_24 = ClockWidgetConfig {
+        use_24h: true,
+        show_seconds: true,
+        show_weekday: true,
+        date_format: "iso".to_string(),
+    };
+    let fmt24 = format_system_time(&cfg_24, 2026, 11, 2, 3, 14, 5, 9);
+    assert_eq!(fmt24.time_text, "14:05:09");
+    assert_eq!(fmt24.period_text, "");
+    assert_eq!(fmt24.weekday_text, "Tuesday");
+    assert_eq!(fmt24.date_text, "2026-11-03");
+
+    let cfg_12 = ClockWidgetConfig {
+        use_24h: false,
+        show_seconds: false,
+        show_weekday: false,
+        date_format: "long".to_string(),
+    };
+    let fmt12 = format_system_time(&cfg_12, 2026, 11, 2, 3, 14, 5, 9);
+    assert_eq!(fmt12.time_text, "2:05");
+    assert_eq!(fmt12.period_text, "PM");
+    assert_eq!(fmt12.weekday_text, "");
+    assert_eq!(fmt12.date_text, "November 3, 2026");
+
+    // Test Clock widget config toggles & persistence
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+    let clock_id = cfg.add_widget(WidgetType::Clock, 1920, 1080);
+
+    assert!(cfg.toggle_clock_24h(&clock_id));
+    assert!(cfg.toggle_clock_seconds(&clock_id));
+    assert!(cfg.toggle_clock_weekday(&clock_id));
+    assert!(cfg.cycle_clock_date_format(&clock_id));
+
+    let w = cfg.widgets.iter().find(|w| w.id == clock_id).unwrap();
+    assert!(w.clock_config.use_24h);
+    assert!(w.clock_config.show_seconds);
+    assert!(!w.clock_config.show_weekday);
+    assert_eq!(w.clock_config.date_format, "short");
+}
+
+#[test]
+fn test_todo_list_widget_crud_reorder_and_persistence() {
+    use grid_launcher::config::LauncherConfig;
+    use grid_launcher::widgets::WidgetType;
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+    let todo_id = cfg.add_widget(WidgetType::TodoList, 1920, 1080);
+
+    // 1. Create tasks
+    let t1_id = cfg
+        .add_todo_task(&todo_id, "Task Alpha", "none", "")
+        .expect("should add Task Alpha");
+    let t2_id = cfg
+        .add_todo_task(&todo_id, "Task Beta", "none", "")
+        .expect("should add Task Beta");
+    let t3_id = cfg
+        .add_todo_task(&todo_id, "Task Gamma", "none", "")
+        .expect("should add Task Gamma");
+
+    let tasks = &cfg
+        .widgets
+        .iter()
+        .find(|w| w.id == todo_id)
+        .unwrap()
+        .todo_config
+        .tasks;
+    assert_eq!(tasks.len(), 3);
+
+    // 2. Edit task title
+    assert!(cfg.edit_todo_task(&todo_id, &t2_id, "Task Beta Edited"));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == todo_id)
+            .unwrap()
+            .todo_config
+            .tasks[1]
+            .title,
+        "Task Beta Edited"
+    );
+
+    // 3. Cycle priority and due date
+    assert!(cfg.cycle_todo_task_priority(&todo_id, &t1_id));
+    assert!(cfg.cycle_todo_task_due_date(&todo_id, &t1_id));
+    let t1 = &cfg
+        .widgets
+        .iter()
+        .find(|w| w.id == todo_id)
+        .unwrap()
+        .todo_config
+        .tasks[0];
+    assert_eq!(t1.priority, "low");
+    assert_eq!(t1.due_date, "Today");
+
+    // 4. Reorder tasks (move Task Gamma up)
+    assert!(cfg.reorder_todo_task(&todo_id, &t3_id, -1));
+    assert_eq!(
+        cfg.widgets
+            .iter()
+            .find(|w| w.id == todo_id)
+            .unwrap()
+            .todo_config
+            .tasks[1]
+            .id,
+        t3_id
+    );
+
+    // 5. Complete task & clear completed tasks
+    assert!(cfg.toggle_todo_task(&todo_id, &t1_id));
+    assert!(cfg.clear_completed_todo_tasks(&todo_id));
+    let remaining = &cfg
+        .widgets
+        .iter()
+        .find(|w| w.id == todo_id)
+        .unwrap()
+        .todo_config
+        .tasks;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|t| !t.completed));
+
+    // 6. Delete individual task & verify persistence
+    assert!(cfg.delete_todo_task(&todo_id, &t3_id));
+    let json = serde_json::to_string(&cfg).expect("serialize");
+    let mut restored: LauncherConfig = serde_json::from_str(&json).expect("deserialize");
+    restored.post_deserialize();
+    let rtasks = &restored
+        .widgets
+        .iter()
+        .find(|w| w.id == todo_id)
+        .unwrap()
+        .todo_config
+        .tasks;
+    assert_eq!(rtasks.len(), 1);
+    assert_eq!(rtasks[0].title, "Task Beta Edited");
+}
+
+#[test]
+fn test_widget_workspace_isolation_and_cross_workspace_move() {
+    use grid_launcher::config::LauncherConfig;
+    use grid_launcher::widgets::WidgetType;
+
+    let mut cfg = LauncherConfig::default();
+    cfg.post_deserialize();
+
+    // Add Clock widget to Workspace 0
+    let clock_id = cfg.add_widget(WidgetType::Clock, 1920, 1080);
+    assert_eq!(cfg.widgets.len(), 1);
+
+    // Create Workspace 1 and switch to it
+    let ws2_id = cfg.create_workspace(None);
+    assert!(cfg.switch_workspace(&ws2_id));
+    assert_eq!(
+        cfg.widgets.len(),
+        0,
+        "New workspace must start with empty widget layer"
+    );
+
+    // Add StickyNotes widget to Workspace 1
+    let sticky_id = cfg.add_widget(WidgetType::StickyNotes, 1920, 1080);
+    assert_eq!(cfg.widgets.len(), 1);
+    assert_eq!(cfg.workspaces[0].widgets.len(), 1);
+    assert_eq!(cfg.workspaces[1].widgets.len(), 1);
+
+    // Switch back to Workspace 0 and move Clock widget from Workspace 0 to Workspace 1
+    let ws1_id = cfg.workspaces[0].id.clone();
+    assert!(cfg.switch_workspace(&ws1_id));
+    assert!(cfg.move_widget_to_workspace(&clock_id, 1, 240, 240, 1920, 1080));
+    assert_eq!(cfg.workspaces[0].widgets.len(), 0);
+    assert_eq!(cfg.workspaces[1].widgets.len(), 2);
+    assert!(cfg.workspaces[1].widgets.iter().any(|w| w.id == clock_id));
+    assert!(cfg.workspaces[1].widgets.iter().any(|w| w.id == sticky_id));
+}
+
 

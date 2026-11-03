@@ -6,3 +6,4 @@ pub mod context_menu;
 pub mod desktop;
 pub mod discovery;
 pub mod log;
+pub mod widgets;

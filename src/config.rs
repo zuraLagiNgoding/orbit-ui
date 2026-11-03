@@ -15,8 +15,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use crate::log;
+use crate::widgets::{
+    StickyChecklistItem, StickyNoteItem, TodoTaskItem, WidgetRecord, WidgetType,
+    clamp_widget_size, find_initial_widget_position, generate_widget_entity_id, now_unix_secs,
+    registry_entry, resolve_widget_placement,
+};
 
-const CONFIG_VERSION: u32 = 3;
+const CONFIG_VERSION: u32 = 4;
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -51,11 +56,23 @@ pub struct WorkspaceRecord {
     pub groups: Vec<GroupRecord>,
     #[serde(default)]
     pub order: Vec<String>, // Top-level ordering in this workspace: "app:<id>" or "group:<id>"
+    #[serde(default)]
+    pub widgets: Vec<WidgetRecord>,
 }
 
 impl WorkspaceRecord {
     pub fn ensure_consistency(&mut self) {
         normalize_layout(&mut self.apps, &self.groups, &mut self.order);
+        let ws_id = self.id.clone();
+        let mut seen_widget_ids = std::collections::HashSet::new();
+        self.widgets.retain_mut(|w| {
+            if w.id.trim().is_empty() {
+                w.id = generate_widget_entity_id("widget", w.widget_type.as_str());
+            }
+            w.workspace_id = ws_id.clone();
+            w.normalize();
+            seen_widget_ids.insert(w.id.clone())
+        });
     }
 }
 
@@ -73,6 +90,8 @@ pub struct LauncherConfig {
     pub groups: Vec<GroupRecord>,
     #[serde(default)]
     pub order: Vec<String>, // Top-level ordering: "app:<id>" or "group:<id>"
+    #[serde(default)]
+    pub widgets: Vec<WidgetRecord>,
 }
 
 fn normalize_layout(apps: &mut [AppRecord], groups: &[GroupRecord], order: &mut Vec<String>) {
@@ -178,15 +197,24 @@ pub fn load() -> LauncherConfig {
 }
 
 pub fn save(cfg: &LauncherConfig) {
+    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = config_path() else { return };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{seq}.tmp"));
     let result = serde_json::to_vec_pretty(cfg)
         .map_err(std::io::Error::other)
         .and_then(|bytes| fs::write(&tmp, bytes))
-        .and_then(|()| fs::rename(&tmp, &path));
+        .and_then(|()| {
+            let res = fs::rename(&tmp, &path);
+            if res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            res
+        });
     if let Err(e) = result {
         log!("config: save failed: {e}");
     }
@@ -206,6 +234,7 @@ impl LauncherConfig {
                 apps: self.apps.clone(),
                 groups: self.groups.clone(),
                 order: self.order.clone(),
+                widgets: self.widgets.clone(),
             });
             self.active_workspace_id = default_id;
         } else {
@@ -239,6 +268,7 @@ impl LauncherConfig {
                 apps: self.apps.clone(),
                 groups: self.groups.clone(),
                 order: self.order.clone(),
+                widgets: self.widgets.clone(),
             });
             self.active_workspace_id = default_id;
         } else if !self.workspaces.iter().any(|w| w.id == self.active_workspace_id) {
@@ -256,6 +286,9 @@ impl LauncherConfig {
             ws.apps = self.apps.clone();
             ws.groups = self.groups.clone();
             ws.order = self.order.clone();
+            ws.widgets = self.widgets.clone();
+            ws.ensure_consistency();
+            self.widgets = ws.widgets.clone();
         }
     }
 
@@ -266,6 +299,7 @@ impl LauncherConfig {
             self.apps = ws.apps.clone();
             self.groups = ws.groups.clone();
             self.order = ws.order.clone();
+            self.widgets = ws.widgets.clone();
         }
     }
 
@@ -324,6 +358,7 @@ impl LauncherConfig {
             apps: Vec::new(),
             groups: Vec::new(),
             order: Vec::new(),
+            widgets: Vec::new(),
         });
 
         self.active_workspace_id = ws_id.clone();
@@ -687,6 +722,728 @@ impl LauncherConfig {
         save(self);
         Some(gid)
     }
+
+    // -----------------------------------------------------------------
+    // Active Workspace Widget Operations (Independent Widget Layer)
+    // -----------------------------------------------------------------
+
+    /// Adds a new widget of `widget_type` to the currently active workspace,
+    /// placing it at a non-overlapping snapped position within `[screen_w, screen_h]`.
+    pub fn add_widget(
+        &mut self,
+        widget_type: WidgetType,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> String {
+        self.ensure_workspaces_initialized();
+        let entry = registry_entry(widget_type);
+        let (x, y) = find_initial_widget_position(
+            &self.widgets,
+            entry.default_width,
+            entry.default_height,
+            screen_w,
+            screen_h,
+        );
+        let ws_id = self.active_workspace_id.clone();
+        let mut record = WidgetRecord::new(widget_type, &ws_id, x, y);
+        while self.widgets.iter().any(|w| w.id == record.id) {
+            record.id = generate_widget_entity_id("widget", entry.type_id);
+        }
+        let wid = record.id.clone();
+        self.widgets.push(record);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        wid
+    }
+
+    /// Removes a widget instance by ID from the active workspace without deleting any external files.
+    pub fn remove_widget(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let before = self.widgets.len();
+        self.widgets.retain(|w| w.id != widget_id);
+        if self.widgets.len() != before {
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Repositions a widget on the active workspace, snapping to the widget layout grid,
+    /// clamping to screen bounds, and preventing overlap with other widgets.
+    pub fn move_widget(
+        &mut self,
+        widget_id: &str,
+        desired_x: i32,
+        desired_y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
+            return false;
+        };
+        let w = self.widgets[idx].width;
+        let h = self.widgets[idx].height;
+        let (nx, ny) = resolve_widget_placement(
+            &self.widgets,
+            desired_x,
+            desired_y,
+            w,
+            h,
+            screen_w,
+            screen_h,
+            Some(widget_id),
+        );
+        self.widgets[idx].x = nx;
+        self.widgets[idx].y = ny;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    /// Resizes a widget on the active workspace, clamping to its registry min/max dimensions,
+    /// snapping to the layout grid, and resolving any overlap.
+    pub fn resize_widget(
+        &mut self,
+        widget_id: &str,
+        desired_width: i32,
+        desired_height: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
+            return false;
+        };
+        let wtype = self.widgets[idx].widget_type;
+        let cur_x = self.widgets[idx].x;
+        let cur_y = self.widgets[idx].y;
+        let (nw, nh) = clamp_widget_size(wtype, desired_width, desired_height);
+        let (nx, ny) = resolve_widget_placement(
+            &self.widgets,
+            cur_x,
+            cur_y,
+            nw,
+            nh,
+            screen_w,
+            screen_h,
+            Some(widget_id),
+        );
+        self.widgets[idx].width = nw;
+        self.widgets[idx].height = nh;
+        self.widgets[idx].x = nx;
+        self.widgets[idx].y = ny;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    /// Moves a widget from the active workspace to `target_workspace_index`,
+    /// preserving all widget configuration and persistent data.
+    pub fn move_widget_to_workspace(
+        &mut self,
+        widget_id: &str,
+        target_workspace_index: usize,
+        desired_x: i32,
+        desired_y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> bool {
+        self.ensure_consistency();
+        let src_ws_idx = self.active_workspace_index();
+        if target_workspace_index >= self.workspaces.len() || src_ws_idx == target_workspace_index {
+            return false;
+        }
+        let Some(pos) = self.workspaces[src_ws_idx]
+            .widgets
+            .iter()
+            .position(|w| w.id == widget_id)
+        else {
+            return false;
+        };
+        let mut moved = self.workspaces[src_ws_idx].widgets.remove(pos);
+        let dest_ws = &mut self.workspaces[target_workspace_index];
+        let (nx, ny) = resolve_widget_placement(
+            &dest_ws.widgets,
+            desired_x,
+            desired_y,
+            moved.width,
+            moved.height,
+            screen_w,
+            screen_h,
+            Some(&moved.id),
+        );
+        moved.workspace_id = dest_ws.id.clone();
+        moved.x = nx;
+        moved.y = ny;
+        dest_ws.widgets.retain(|w| w.id != moved.id);
+        dest_ws.widgets.push(moved);
+        dest_ws.ensure_consistency();
+
+        self.active_workspace_id = self.workspaces[target_workspace_index].id.clone();
+        self.load_fields_from_active_workspace();
+        save(self);
+        true
+    }
+
+    // --- Image Widget Mutations ---
+
+    pub fn set_widget_images(
+        &mut self,
+        widget_id: &str,
+        paths: Vec<String>,
+        append: bool,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let clean: Vec<String> = paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        if append {
+            for p in clean {
+                if !w.image_config.images.iter().any(|existing| existing.eq_ignore_ascii_case(&p)) {
+                    w.image_config.images.push(p);
+                }
+            }
+            w.image_config.active_index = w.image_config.images.len().saturating_sub(1);
+        } else {
+            w.image_config.images = clean;
+            w.image_config.active_index = 0;
+        }
+        w.image_config.normalize();
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn remove_widget_current_image(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if w.image_config.images.is_empty() {
+            return false;
+        }
+        let idx = w.image_config.active_index.min(w.image_config.images.len() - 1);
+        w.image_config.images.remove(idx);
+        w.image_config.normalize();
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn step_widget_image(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let len = w.image_config.images.len();
+        if len <= 1 {
+            return false;
+        }
+        let cur = w.image_config.active_index as i32;
+        let next = (cur + delta).rem_euclid(len as i32) as usize;
+        w.image_config.active_index = next;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn set_widget_image_display_mode(&mut self, widget_id: &str, mode: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "contain" => "contain",
+            "stretch" => "stretch",
+            _ => "cover",
+        };
+        w.image_config.display_mode = normalized.to_string();
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn toggle_widget_slideshow(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.image_config.slideshow_enabled = !w.image_config.slideshow_enabled;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn cycle_widget_slideshow_interval(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.image_config.slideshow_interval_secs = match w.image_config.slideshow_interval_secs {
+            5 => 10,
+            10 => 30,
+            30 => 60,
+            _ => 5,
+        };
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    // --- Sticky Notes Widget Mutations ---
+
+    pub fn add_sticky_note(&mut self, widget_id: &str) -> Option<String> {
+        self.ensure_workspaces_initialized();
+        let w = self.widgets.iter_mut().find(|w| w.id == widget_id)?;
+        let next_num = w.sticky_config.notes.len() + 1;
+        let current_color = w
+            .sticky_config
+            .notes
+            .get(w.sticky_config.active_note_index)
+            .map(|n| n.color.clone())
+            .unwrap_or_else(|| "yellow".to_string());
+        let note = StickyNoteItem {
+            id: generate_widget_entity_id("note", &format!("Note {next_num}")),
+            title: format!("Note {next_num}"),
+            content: String::new(),
+            color: current_color,
+            format_mode: "text".to_string(),
+            checklist: Vec::new(),
+        };
+        let nid = note.id.clone();
+        w.sticky_config.notes.push(note);
+        w.sticky_config.active_note_index = w.sticky_config.notes.len() - 1;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        Some(nid)
+    }
+
+    pub fn delete_sticky_note(&mut self, widget_id: &str, note_index: usize) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if note_index >= w.sticky_config.notes.len() {
+            return false;
+        }
+        w.sticky_config.notes.remove(note_index);
+        w.sticky_config.normalize();
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn select_sticky_note(&mut self, widget_id: &str, note_index: usize) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if note_index >= w.sticky_config.notes.len() {
+            return false;
+        }
+        w.sticky_config.active_note_index = note_index;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    /// Updates the active note's title and content. If `save_now` is false, updates
+    /// in-memory state immediately and defers disk write to the debounced flush timer.
+    pub fn update_sticky_note_content(
+        &mut self,
+        widget_id: &str,
+        title: &str,
+        content: &str,
+        save_now: bool,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            if !title.trim().is_empty() {
+                note.title = title.trim().to_string();
+            }
+            note.content = content.to_string();
+            self.sync_fields_to_active_workspace();
+            if save_now {
+                save(self);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_sticky_note_color(&mut self, widget_id: &str, color: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            note.color = color.trim().to_ascii_lowercase();
+            w.sticky_config.normalize();
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_sticky_note_format_mode(&mut self, widget_id: &str, mode: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            let target_mode = match mode.trim().to_ascii_lowercase().as_str() {
+                "bullets" => "bullets",
+                "checklist" => "checklist",
+                _ => "text",
+            };
+            // When switching to bullets, prefix non-empty lines with "• " if not already prefixed
+            if target_mode == "bullets" && !note.content.trim().is_empty() {
+                let formatted: Vec<String> = note
+                    .content
+                    .lines()
+                    .map(|line| {
+                        let t = line.trim_start();
+                        if t.is_empty() || t.starts_with("• ") || t.starts_with("- ") {
+                            line.to_string()
+                        } else {
+                            format!("• {t}")
+                        }
+                    })
+                    .collect();
+                note.content = formatted.join("\n");
+            }
+            note.format_mode = target_mode.to_string();
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_sticky_checklist_item(&mut self, widget_id: &str, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            note.checklist.push(StickyChecklistItem {
+                id: generate_widget_entity_id("chk", trimmed),
+                text: trimmed.to_string(),
+                checked: false,
+            });
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_sticky_checklist_item(&mut self, widget_id: &str, item_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            if let Some(item) = note.checklist.iter_mut().find(|c| c.id == item_id) {
+                item.checked = !item.checked;
+                self.sync_fields_to_active_workspace();
+                save(self);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn delete_sticky_checklist_item(&mut self, widget_id: &str, item_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            let before = note.checklist.len();
+            note.checklist.retain(|c| c.id != item_id);
+            if note.checklist.len() != before {
+                self.sync_fields_to_active_workspace();
+                save(self);
+                return true;
+            }
+        }
+        false
+    }
+
+    // --- Clock & Date Widget Mutations ---
+
+    pub fn toggle_clock_24h(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.use_24h = !w.clock_config.use_24h;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn toggle_clock_seconds(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.show_seconds = !w.clock_config.show_seconds;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn toggle_clock_weekday(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.show_weekday = !w.clock_config.show_weekday;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn cycle_clock_date_format(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.date_format = match w.clock_config.date_format.as_str() {
+            "long" => "short".to_string(),
+            "short" => "iso".to_string(),
+            _ => "long".to_string(),
+        };
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    // --- To-do List Widget Mutations ---
+
+    pub fn add_todo_task(
+        &mut self,
+        widget_id: &str,
+        title: &str,
+        priority: &str,
+        due_date: &str,
+    ) -> Option<String> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.ensure_workspaces_initialized();
+        let w = self.widgets.iter_mut().find(|w| w.id == widget_id)?;
+        // Prevent accidental rapid duplicate task creation (same incomplete title added within 2 seconds)
+        let now = now_unix_secs();
+        if w.todo_config.tasks.iter().any(|t| {
+            !t.completed
+                && t.title.eq_ignore_ascii_case(trimmed)
+                && now.saturating_sub(t.created_at) <= 2
+        }) {
+            return None;
+        }
+        let prio = match priority.trim().to_ascii_lowercase().as_str() {
+            "high" => "high",
+            "medium" => "medium",
+            "low" => "low",
+            _ => "none",
+        };
+        let tid = generate_widget_entity_id("task", trimmed);
+        let order = w.todo_config.tasks.len() as i32;
+        w.todo_config.tasks.push(TodoTaskItem {
+            id: tid.clone(),
+            title: trimmed.to_string(),
+            completed: false,
+            order,
+            created_at: now,
+            due_date: due_date.trim().to_string(),
+            priority: prio.to_string(),
+        });
+        w.todo_config.normalize();
+        self.sync_fields_to_active_workspace();
+        save(self);
+        Some(tid)
+    }
+
+    pub fn toggle_todo_task(&mut self, widget_id: &str, task_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if let Some(t) = w.todo_config.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.completed = !t.completed;
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn edit_todo_task(&mut self, widget_id: &str, task_id: &str, new_title: &str) -> bool {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if let Some(t) = w.todo_config.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.title = trimmed.to_string();
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_todo_task(&mut self, widget_id: &str, task_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let before = w.todo_config.tasks.len();
+        w.todo_config.tasks.retain(|t| t.id != task_id);
+        if w.todo_config.tasks.len() != before {
+            w.todo_config.normalize();
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reorder_todo_task(&mut self, widget_id: &str, task_id: &str, dir: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let len = w.todo_config.tasks.len();
+        let Some(idx) = w.todo_config.tasks.iter().position(|t| t.id == task_id) else {
+            return false;
+        };
+        let target_idx = if dir < 0 {
+            if idx == 0 {
+                return false;
+            }
+            idx - 1
+        } else if dir > 0 {
+            if idx + 1 >= len {
+                return false;
+            }
+            idx + 1
+        } else {
+            return false;
+        };
+        w.todo_config.tasks.swap(idx, target_idx);
+        w.todo_config.normalize();
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn cycle_todo_task_priority(&mut self, widget_id: &str, task_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if let Some(t) = w.todo_config.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.priority = match t.priority.as_str() {
+                "none" => "low".to_string(),
+                "low" => "medium".to_string(),
+                "medium" => "high".to_string(),
+                _ => "none".to_string(),
+            };
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cycle_todo_task_due_date(&mut self, widget_id: &str, task_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if let Some(t) = w.todo_config.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.due_date = match t.due_date.as_str() {
+                "" => "Today".to_string(),
+                "Today" => "Tomorrow".to_string(),
+                "Tomorrow" => "This Week".to_string(),
+                _ => String::new(),
+            };
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_completed_todo_tasks(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let before = w.todo_config.tasks.len();
+        w.todo_config.tasks.retain(|t| !t.completed);
+        if w.todo_config.tasks.len() != before {
+            w.todo_config.normalize();
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn flush_save(&mut self) {
+        self.sync_fields_to_active_workspace();
+        save(self);
+    }
 }
 
 /// Initial seed: loads existing apps from cache, picks a clean set of user-facing apps,
@@ -721,6 +1478,7 @@ fn seed_initial() -> LauncherConfig {
         apps,
         groups: Vec::new(),
         order: Vec::new(),
+        widgets: Vec::new(),
     };
     cfg.ensure_consistency();
     save(&cfg);

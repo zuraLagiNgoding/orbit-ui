@@ -8,9 +8,11 @@ mod context_menu;
 mod desktop;
 mod discovery;
 mod log;
+mod widgets;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,12 +20,16 @@ use std::time::{Duration, Instant};
 use slint::winit_030::winit;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::WinitWindowAccessor;
-use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
 use config::{AppRecord, LauncherConfig, WorkspaceRecord};
+use widgets::{
+    WidgetRecord, WidgetType, format_clock_and_date, load_widget_image_data, pick_image_files,
+    registry_entry, widget_image_cache_key,
+};
 
 slint::include_modules!();
 
@@ -36,8 +42,13 @@ slint::include_modules!();
 #[derive(Default)]
 struct UiModelCache {
     icons: HashMap<String, Image>,
+    widget_images: HashMap<String, Image>,
     workspace_models: HashMap<String, (u64, ModelRc<GridItem>)>,
     last_workspace_create: Option<Instant>,
+    slideshow_last_step: HashMap<String, Instant>,
+    dirty_autosave: bool,
+    last_autosave_edit: Option<Instant>,
+    last_clock_signature: String,
 }
 
 fn workspace_layout_fingerprint(ws: &WorkspaceRecord) -> u64 {
@@ -74,6 +85,192 @@ impl UiModelCache {
 
     fn invalidate_workspace(&mut self, workspace_id: &str) {
         self.workspace_models.remove(workspace_id);
+    }
+
+    fn get_or_load_widget_image(&mut self, path_str: &str) -> (Image, bool, bool) {
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() {
+            return (Image::default(), false, false);
+        }
+        let path = Path::new(trimmed);
+        if !path.exists() || !path.is_file() {
+            return (Image::default(), false, true);
+        }
+        let Some(cache_key) = widget_image_cache_key(path) else {
+            return (Image::default(), false, true);
+        };
+        if let Some(img) = self.widget_images.get(&cache_key) {
+            return (img.clone(), true, false);
+        }
+        if let Some(data) = load_widget_image_data(path) {
+            let img = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                &data.rgba,
+                data.width,
+                data.height,
+            ));
+            self.widget_images.insert(cache_key, img.clone());
+            (img, true, false)
+        } else {
+            (Image::default(), false, true)
+        }
+    }
+
+    fn build_workspace_widgets_model(&mut self, ws: &WorkspaceRecord) -> ModelRc<WidgetItemUi> {
+        let mut items = Vec::with_capacity(ws.widgets.len());
+        for w in &ws.widgets {
+            if !w.visible {
+                continue;
+            }
+            items.push(self.build_widget_item_ui(w));
+        }
+        ModelRc::from(Rc::new(VecModel::from(items)))
+    }
+
+    fn build_widget_item_ui(&mut self, w: &WidgetRecord) -> WidgetItemUi {
+        let entry = registry_entry(w.widget_type);
+
+        // 1. Clock & Date fields
+        let formatted_clock = if w.widget_type == WidgetType::Clock {
+            format_clock_and_date(&w.clock_config)
+        } else {
+            widgets::FormattedClock {
+                time_text: String::new(),
+                period_text: String::new(),
+                date_text: String::new(),
+                weekday_text: String::new(),
+            }
+        };
+
+        // 2. Image Widget fields
+        let (image_data, image_has_data, image_missing_file, image_file_label) =
+            if w.widget_type == WidgetType::Image {
+                if let Some(cur_path) = w.image_config.current_image_path() {
+                    let (img, has, missing) = self.get_or_load_widget_image(cur_path);
+                    let label = Path::new(cur_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    (img, has, missing, label)
+                } else {
+                    (Image::default(), false, false, String::new())
+                }
+            } else {
+                (Image::default(), false, false, String::new())
+            };
+
+        // 3. Sticky Notes fields
+        let active_note_idx = w
+            .sticky_config
+            .active_note_index
+            .min(w.sticky_config.notes.len().saturating_sub(1));
+        let active_note = w.sticky_config.notes.get(active_note_idx);
+        let sticky_tabs: Vec<WidgetStickyTabUi> = w
+            .sticky_config
+            .notes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| WidgetStickyTabUi {
+                index: idx as i32,
+                title: n.title.clone().into(),
+                active: idx == active_note_idx,
+            })
+            .collect();
+        let sticky_checklist: Vec<WidgetStickyChecklistUi> = active_note
+            .map(|n| {
+                n.checklist
+                    .iter()
+                    .map(|c| WidgetStickyChecklistUi {
+                        id: c.id.clone().into(),
+                        text: c.text.clone().into(),
+                        checked: c.checked,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 4. To-do List fields
+        let mut todo_tasks = Vec::with_capacity(w.todo_config.tasks.len());
+        let mut incomplete_count = 0i32;
+        let mut completed_count = 0i32;
+        // Display incomplete tasks prominently first, followed by completed tasks
+        for t in w.todo_config.tasks.iter().filter(|t| !t.completed) {
+            incomplete_count += 1;
+            todo_tasks.push(WidgetTodoTaskUi {
+                id: t.id.clone().into(),
+                title: t.title.clone().into(),
+                completed: false,
+                due_date: t.due_date.clone().into(),
+                priority: t.priority.clone().into(),
+            });
+        }
+        for t in w.todo_config.tasks.iter().filter(|t| t.completed) {
+            completed_count += 1;
+            todo_tasks.push(WidgetTodoTaskUi {
+                id: t.id.clone().into(),
+                title: t.title.clone().into(),
+                completed: true,
+                due_date: t.due_date.clone().into(),
+                priority: t.priority.clone().into(),
+            });
+        }
+
+        WidgetItemUi {
+            id: w.id.clone().into(),
+            widget_type: w.widget_type.as_str().into(),
+            x: w.x as f32,
+            y: w.y as f32,
+            w: w.width as f32,
+            h: w.height as f32,
+            min_w: entry.min_width as f32,
+            min_h: entry.min_height as f32,
+            max_w: entry.max_width as f32,
+            max_h: entry.max_height as f32,
+
+            clock_time: formatted_clock.time_text.into(),
+            clock_period: formatted_clock.period_text.into(),
+            clock_date: formatted_clock.date_text.into(),
+            clock_weekday: formatted_clock.weekday_text.into(),
+            clock_use_24h: w.clock_config.use_24h,
+            clock_show_seconds: w.clock_config.show_seconds,
+            clock_show_weekday: w.clock_config.show_weekday,
+            clock_date_format: w.clock_config.date_format.clone().into(),
+
+            image_data,
+            image_has_data,
+            image_missing_file,
+            image_count: w.image_config.images.len() as i32,
+            image_active_index: w.image_config.active_index as i32,
+            image_display_mode: w.image_config.display_mode.clone().into(),
+            image_slideshow_enabled: w.image_config.slideshow_enabled,
+            image_slideshow_interval: w.image_config.slideshow_interval_secs as i32,
+            image_file_label: image_file_label.into(),
+
+            sticky_note_count: w.sticky_config.notes.len() as i32,
+            sticky_active_index: active_note_idx as i32,
+            sticky_title: active_note
+                .map(|n| n.title.clone())
+                .unwrap_or_default()
+                .into(),
+            sticky_content: active_note
+                .map(|n| n.content.clone())
+                .unwrap_or_default()
+                .into(),
+            sticky_color: active_note
+                .map(|n| n.color.clone())
+                .unwrap_or_else(|| "yellow".to_string())
+                .into(),
+            sticky_format_mode: active_note
+                .map(|n| n.format_mode.clone())
+                .unwrap_or_else(|| "text".to_string())
+                .into(),
+            sticky_tabs: ModelRc::from(Rc::new(VecModel::from(sticky_tabs))),
+            sticky_checklist: ModelRc::from(Rc::new(VecModel::from(sticky_checklist))),
+
+            todo_tasks: ModelRc::from(Rc::new(VecModel::from(todo_tasks))),
+            todo_incomplete_count: incomplete_count,
+            todo_completed_count: completed_count,
+        }
     }
 
     fn get_or_build_workspace_model(&mut self, ws: &WorkspaceRecord) -> ModelRc<GridItem> {
@@ -719,7 +916,561 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // =================================================================
+    // 23. Widget System Callbacks & Lightweight Lifecycle Timer
+    // =================================================================
+
+    // Add Widget
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_add_widget(move |wtype_str, screen_w, screen_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(wtype) = WidgetType::from_str(&wtype_str) else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            let wid = cfg.add_widget(wtype, screen_w, screen_h);
+            log!("widget: added {:?} ('{wid}') to workspace '{}'", wtype, cfg.active_workspace_id);
+            let mut cache = cache_clone.borrow_mut();
+            refresh_widgets_model(&ui, &cfg, &mut cache);
+        });
+    }
+
+    // Remove Widget
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_remove_widget(move |widget_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wid = widget_id.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.remove_widget(&wid) {
+                log!("widget: removed '{wid}' from workspace '{}'", cfg.active_workspace_id);
+                let mut cache = cache_clone.borrow_mut();
+                cache.slideshow_last_step.remove(&wid);
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // Move Widget
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_move_widget(move |widget_id, x, y, screen_w, screen_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wid = widget_id.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.move_widget(&wid, x, y, screen_w, screen_h) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // Resize Widget
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_resize_widget(move |widget_id, w, h, screen_w, screen_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wid = widget_id.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.resize_widget(&wid, w, h, screen_w, screen_h) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // Move Widget Across Workspaces
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_move_widget_to_workspace(move |widget_id, target_ws_idx, x, y, screen_w, screen_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            if target_ws_idx < 0 {
+                return;
+            }
+            let wid = widget_id.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.move_widget_to_workspace(&wid, target_ws_idx as usize, x, y, screen_w, screen_h) {
+                log!("widget: moved '{wid}' to workspace index {target_ws_idx}");
+                let mut cache = cache_clone.borrow_mut();
+                refresh_grid_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // Clock & Date Widget Callbacks
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_clock_toggle_24h(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.toggle_clock_24h(&wid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_clock_toggle_seconds(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.toggle_clock_seconds(&wid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_clock_toggle_weekday(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.toggle_clock_weekday(&wid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_clock_cycle_date_format(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.cycle_clock_date_format(&wid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // Image Widget Callbacks
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_image_pick(move |wid, append| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wid_str = wid.to_string();
+            let picked = pick_image_files();
+            if picked.is_empty() {
+                return;
+            }
+            let path_strings: Vec<String> = picked
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.set_widget_images(&wid_str, path_strings, append) {
+                let mut cache = cache_clone.borrow_mut();
+                cache.slideshow_last_step.insert(wid_str, Instant::now());
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_image_remove_current(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.remove_widget_current_image(&wid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_image_step(move |wid, delta| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wid_str = wid.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.step_widget_image(&wid_str, delta) {
+                let mut cache = cache_clone.borrow_mut();
+                cache.slideshow_last_step.insert(wid_str, Instant::now());
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_image_set_mode(move |wid, mode| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.set_widget_image_display_mode(&wid, &mode) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_image_toggle_slideshow(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wid_str = wid.to_string();
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.toggle_widget_slideshow(&wid_str) {
+                let mut cache = cache_clone.borrow_mut();
+                cache.slideshow_last_step.insert(wid_str, Instant::now());
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_image_cycle_interval(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.cycle_widget_slideshow_interval(&wid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // Sticky Notes Widget Callbacks
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_add_note(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.add_sticky_note(&wid).is_some() {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_delete_note(move |wid, idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            if idx < 0 {
+                return;
+            }
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.delete_sticky_note(&wid, idx as usize) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_select_note(move |wid, idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            if idx < 0 {
+                return;
+            }
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.select_sticky_note(&wid, idx as usize) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_update_note(move |wid, title, content, save_now| {
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.update_sticky_note_content(&wid, &title, &content, save_now) {
+                let mut cache = cache_clone.borrow_mut();
+                if !save_now {
+                    cache.dirty_autosave = true;
+                    cache.last_autosave_edit = Some(Instant::now());
+                } else {
+                    cache.dirty_autosave = false;
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_set_color(move |wid, color| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.set_sticky_note_color(&wid, &color) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_set_format_mode(move |wid, mode| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.set_sticky_note_format_mode(&wid, &mode) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_add_check(move |wid, text| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.add_sticky_checklist_item(&wid, &text) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_toggle_check(move |wid, cid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.toggle_sticky_checklist_item(&wid, &cid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_sticky_delete_check(move |wid, cid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.delete_sticky_checklist_item(&wid, &cid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // To-do List Widget Callbacks
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_add_task(move |wid, title, prio, due| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.add_todo_task(&wid, &title, &prio, &due).is_some() {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_toggle_task(move |wid, tid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.toggle_todo_task(&wid, &tid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_edit_task(move |wid, tid, new_title| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.edit_todo_task(&wid, &tid, &new_title) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_delete_task(move |wid, tid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.delete_todo_task(&wid, &tid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_reorder_task(move |wid, tid, dir| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.reorder_todo_task(&wid, &tid, dir) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_cycle_priority(move |wid, tid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.cycle_todo_task_priority(&wid, &tid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_cycle_due_date(move |wid, tid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.cycle_todo_task_due_date(&wid, &tid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        ui.on_widget_todo_clear_completed(move |wid| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            if cfg.clear_completed_todo_tasks(&wid) {
+                let mut cache = cache_clone.borrow_mut();
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+    }
+
+    // Lightweight 1-second Widget Lifecycle Timer:
+    // - Flushes debounced Sticky Notes edits after 600ms of typing inactivity.
+    // - Advances active workspace Image slideshows when enabled.
+    // - Updates active workspace Clock widgets ONLY when displayed time/date string changes.
+    let _widget_timer = {
+        let timer = Timer::default();
+        let weak = ui.as_weak();
+        let cfg_clone = config_arc.clone();
+        let cache_clone = ui_cache.clone();
+        timer.start(TimerMode::Repeated, Duration::from_millis(1000), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cfg = cfg_clone.lock().unwrap();
+            let mut cache = cache_clone.borrow_mut();
+
+            // 1. Debounced autosave flush for Sticky Notes
+            if cache.dirty_autosave {
+                let should_flush = cache
+                    .last_autosave_edit
+                    .map(|t| t.elapsed() >= Duration::from_millis(600))
+                    .unwrap_or(true);
+                if should_flush {
+                    cfg.flush_save();
+                    cache.dirty_autosave = false;
+                }
+            }
+
+            let mut needs_ui_refresh = false;
+
+            // 2. Check active workspace Clock widgets & Image slideshows
+            let now = Instant::now();
+            let mut clock_sig = String::new();
+            let mut slideshow_steps = Vec::new();
+
+            for w in &cfg.widgets {
+                if !w.visible {
+                    continue;
+                }
+                if w.widget_type == WidgetType::Clock {
+                    let fmt = format_clock_and_date(&w.clock_config);
+                    clock_sig.push_str(&format!(
+                        "{}:{}:{}:{}:{};",
+                        w.id, fmt.time_text, fmt.period_text, fmt.date_text, fmt.weekday_text
+                    ));
+                } else if w.widget_type == WidgetType::Image
+                    && w.image_config.slideshow_enabled
+                    && w.image_config.images.len() > 1
+                {
+                    let interval = Duration::from_secs(w.image_config.slideshow_interval_secs.max(5) as u64);
+                    let last = cache.slideshow_last_step.entry(w.id.clone()).or_insert(now);
+                    if now.duration_since(*last) >= interval {
+                        *last = now;
+                        slideshow_steps.push(w.id.clone());
+                    }
+                }
+            }
+
+            if !clock_sig.is_empty() && clock_sig != cache.last_clock_signature {
+                cache.last_clock_signature = clock_sig;
+                needs_ui_refresh = true;
+            }
+
+            for wid in slideshow_steps {
+                if cfg.step_widget_image(&wid, 1) {
+                    needs_ui_refresh = true;
+                }
+            }
+
+            // Only rebuild active workspace widget model when clock text changed or slideshow stepped,
+            // and never while the user is actively typing inside a Sticky Note!
+            if needs_ui_refresh && !cache.dirty_autosave {
+                refresh_widgets_model(&ui, &cfg, &mut cache);
+            }
+        });
+        timer
+    };
+
     ui.run()?;
+
+    // Ensure any pending debounced edits are safely flushed on exit
+    {
+        let mut cfg = config_arc.lock().unwrap();
+        cfg.flush_save();
+    }
     Ok(())
 }
 
@@ -782,6 +1533,37 @@ fn refresh_grid_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut UiM
         }
     } else {
         ui.set_next_workspace_items(ModelRc::default());
+    }
+
+    // 4. Bind Independent Widget Layer Models (Active + Adjacent Virtualized)
+    refresh_widgets_model(ui, cfg, cache);
+}
+
+fn refresh_widgets_model(ui: &LauncherWindow, cfg: &LauncherConfig, cache: &mut UiModelCache) {
+    let active_idx = cfg.active_workspace_index();
+    if let Some(active_ws) = cfg.workspaces.get(active_idx) {
+        let active_widgets = cache.build_workspace_widgets_model(active_ws);
+        ui.set_active_widgets(active_widgets);
+    } else {
+        ui.set_active_widgets(ModelRc::default());
+    }
+
+    if active_idx > 0 {
+        if let Some(prev_ws) = cfg.workspaces.get(active_idx - 1) {
+            let prev_widgets = cache.build_workspace_widgets_model(prev_ws);
+            ui.set_prev_workspace_widgets(prev_widgets);
+        }
+    } else {
+        ui.set_prev_workspace_widgets(ModelRc::default());
+    }
+
+    if active_idx + 1 < cfg.workspaces.len() {
+        if let Some(next_ws) = cfg.workspaces.get(active_idx + 1) {
+            let next_widgets = cache.build_workspace_widgets_model(next_ws);
+            ui.set_next_workspace_widgets(next_widgets);
+        }
+    } else {
+        ui.set_next_workspace_widgets(ModelRc::default());
     }
 }
 
