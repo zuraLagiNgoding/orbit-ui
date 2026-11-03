@@ -78,11 +78,25 @@ pub struct LauncherConfig {
 fn normalize_layout(apps: &mut [AppRecord], groups: &[GroupRecord], order: &mut Vec<String>) {
     let valid_groups: std::collections::HashSet<_> = groups.iter().map(|g| g.id.as_str()).collect();
 
-    // Any apps whose group no longer exists become top-level
+    // Any apps whose group no longer exists become top-level; also sanitize legacy titles
     for app in apps.iter_mut() {
         if let Some(ref gid) = app.group_id {
             if !valid_groups.contains(gid.as_str()) {
                 app.group_id = None;
+            }
+        }
+        let cleaned = crate::apps::strip_file_extensions_and_shortcut_suffix(&app.name);
+        if !cleaned.is_empty() && cleaned != app.name {
+            app.name = cleaned;
+        }
+        if app.target.to_lowercase().ends_with(".lnk") {
+            let p = std::path::Path::new(&app.target);
+            let stem_name = crate::apps::resolve_shortcut_display_name(p);
+            if !stem_name.is_empty() && app.name != stem_name && p.exists() {
+                let info = crate::apps::resolve_shortcut(p);
+                if !info.description.is_empty() && info.description.trim() == app.name.trim() {
+                    app.name = stem_name;
+                }
             }
         }
     }
@@ -456,10 +470,12 @@ impl LauncherConfig {
 
     pub fn add_app(&mut self, record: AppRecord) -> bool {
         self.ensure_workspaces_initialized();
-        // Prevent exact duplicates by target path or id within the active workspace
+        // Prevent exact duplicates by id or (target path + arguments) within the active workspace
         if self.apps.iter().any(|a| {
             a.id == record.id
-                || (!record.target.is_empty() && a.target.eq_ignore_ascii_case(&record.target))
+                || (!record.target.is_empty()
+                    && a.target.eq_ignore_ascii_case(&record.target)
+                    && a.arguments.trim().eq_ignore_ascii_case(record.arguments.trim()))
         }) {
             return false;
         }

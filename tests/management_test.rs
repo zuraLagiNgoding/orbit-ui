@@ -393,3 +393,202 @@ fn test_native_context_menus() {
         }
     }
 }
+
+#[test]
+fn test_clean_application_titles_never_use_comments() {
+    let _guard = ConfigBackupGuard::new();
+
+    // 1. Shortcut filenames without .lnk extension
+    assert_eq!(
+        grid_launcher::apps::resolve_shortcut_display_name(std::path::Path::new(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk"
+        )),
+        "Visual Studio Code"
+    );
+    assert_eq!(
+        grid_launcher::apps::resolve_shortcut_display_name(std::path::Path::new(
+            r"C:\Users\User\Desktop\Google Chrome - Shortcut.lnk"
+        )),
+        "Google Chrome"
+    );
+
+    // 2. Executable fallback names without .exe extension
+    assert_eq!(
+        grid_launcher::apps::resolve_executable_display_name(std::path::Path::new(
+            r"C:\Program Files\Steam\steam.exe"
+        )),
+        "steam"
+    );
+
+    // 3. Installed application metadata name resolution (strips architecture/version clutter, keeps real numbers)
+    assert_eq!(
+        grid_launcher::apps::resolve_installed_display_name("7-Zip 24.08 (x64)"),
+        "7-Zip"
+    );
+    assert_eq!(
+        grid_launcher::apps::resolve_installed_display_name("Mozilla Firefox (x64 en-US)"),
+        "Mozilla Firefox"
+    );
+    assert_eq!(
+        grid_launcher::apps::resolve_installed_display_name("OBS Studio (64-bit)"),
+        "OBS Studio"
+    );
+    assert_eq!(
+        grid_launcher::apps::resolve_installed_display_name("Counter-Strike 2"),
+        "Counter-Strike 2"
+    );
+    assert_eq!(
+        grid_launcher::apps::resolve_installed_display_name(
+            "Visual Studio Code - Code Editing. Redefined."
+        ),
+        "Visual Studio Code"
+    );
+
+    // 4. Packaged application display names
+    assert_eq!(
+        grid_launcher::apps::resolve_packaged_display_name("Windows Terminal"),
+        "Windows Terminal"
+    );
+
+    // 5. Create a real temporary .lnk file with a long shortcut comment (Description)
+    // and verify add_from_path uses the .lnk filename ("My Clean Launcher App") and NEVER the comment!
+    let notepad = std::path::Path::new(r"C:\Windows\notepad.exe");
+    if notepad.exists() {
+        let temp_lnk = std::env::temp_dir().join("My Clean Launcher App.lnk");
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            if let Ok(link) = windows::Win32::System::Com::CoCreateInstance::<
+                _,
+                windows::Win32::UI::Shell::IShellLinkW,
+            >(
+                &windows::Win32::UI::Shell::ShellLink,
+                None,
+                windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+            ) {
+                let _ = link.SetPath(windows::core::w!(r"C:\Windows\notepad.exe"));
+                let _ = link.SetArguments(windows::core::w!("--profile test"));
+                let _ = link.SetWorkingDirectory(windows::core::w!(r"C:\Windows"));
+                let _ = link.SetDescription(windows::core::w!(
+                    "Verbose Shortcut Comment Metadata That Should Never Be Used As Title"
+                ));
+                if let Ok(persist) =
+                    windows::core::Interface::cast::<windows::Win32::System::Com::IPersistFile>(&link)
+                {
+                    let wide: Vec<u16> = temp_lnk
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let _ = persist.Save(windows::core::PCWSTR(wide.as_ptr()), true);
+                }
+            }
+        }
+
+        if temp_lnk.exists() {
+            let rec = grid_launcher::apps::add_from_path(&temp_lnk, None)
+                .expect("add_from_path on .lnk with comment should succeed");
+            assert_eq!(rec.name, "My Clean Launcher App");
+            assert_ne!(
+                rec.name,
+                "Verbose Shortcut Comment Metadata That Should Never Be Used As Title"
+            );
+            assert_eq!(rec.arguments, "--profile test");
+            assert_eq!(rec.working_dir, r"C:\Windows");
+            let _ = std::fs::remove_file(&temp_lnk);
+        }
+    }
+}
+
+#[test]
+fn test_progressive_application_discovery_and_deduplication() {
+    let _guard = ConfigBackupGuard::new();
+
+    // 1. Test cross-source deduplication & argument preservation
+    let mut dedup = grid_launcher::discovery::ApplicationDeduplicator::new();
+    let chrome_exe = std::path::Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+
+    // First shortcut (no args) -> accepted
+    let id1 = dedup.register(
+        "Google Chrome",
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk",
+        Some(chrome_exe),
+        "",
+        false,
+    );
+    assert!(id1.is_some());
+
+    // Duplicate shortcut pointing to same exe with same empty args -> deduplicated!
+    let id_dup = dedup.register(
+        "Google Chrome",
+        r"C:\Users\User\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk",
+        Some(chrome_exe),
+        "",
+        false,
+    );
+    assert!(id_dup.is_none());
+
+    // Registry entry pointing to same exe -> deduplicated!
+    let id_reg = dedup.register(
+        "Google Chrome",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        Some(chrome_exe),
+        "",
+        true,
+    );
+    assert!(id_reg.is_none());
+
+    // Distinct shortcut pointing to same exe with DIFFERENT launch arguments -> preserved!
+    let id_incognito = dedup.register(
+        "Google Chrome (Incognito)",
+        r"C:\Users\User\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Chrome Incognito.lnk",
+        Some(chrome_exe),
+        "--incognito",
+        false,
+    );
+    assert!(id_incognito.is_some());
+    assert_ne!(id1, id_incognito);
+
+    // 2. Test progressive discovery & safe cancellation after receiving first batch of apps
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_clone = cancel.clone();
+    let mut discovered_list = Vec::new();
+
+    grid_launcher::discovery::discover_applications_progressive(cancel_clone, |app| {
+        assert!(!app.name.trim().is_empty());
+        assert!(!app.name.to_lowercase().ends_with(".lnk"));
+        assert!(!app.name.to_lowercase().ends_with(".exe"));
+        discovered_list.push(app);
+        if discovered_list.len() >= 5 {
+            // Cancel early to verify responsive cancellation
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+
+    assert!(
+        !discovered_list.is_empty(),
+        "Progressive discovery should find at least 1 application before cancellation"
+    );
+    assert!(
+        discovered_list.len() <= 6,
+        "Cancellation should stop discovery promptly (got {})",
+        discovered_list.len()
+    );
+
+    // 3. Convert discovered application to AppRecord and verify duplicate prevention in workspace
+    let first = &discovered_list[0];
+    let record = grid_launcher::discovery::discovered_app_to_record(first, None)
+        .expect("discovered_app_to_record should succeed");
+    assert_eq!(record.name, first.name);
+    assert_eq!(record.target, first.target);
+    assert!(record.icon_file.is_some());
+
+    let mut cfg = grid_launcher::config::LauncherConfig::default();
+    cfg.post_deserialize();
+    assert!(cfg.add_app(record.clone()));
+    // Adding the exact same application again to the same workspace must be rejected
+    assert!(!cfg.add_app(record));
+}
+

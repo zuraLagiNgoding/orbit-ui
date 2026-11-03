@@ -6,6 +6,7 @@ mod cache;
 mod config;
 mod context_menu;
 mod desktop;
+mod discovery;
 mod log;
 
 use std::cell::RefCell;
@@ -306,7 +307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 4. Add App (Open Native File Dialog)
+    // 4. Add App (Open Native Windows Application Discovery & Selection Dialog)
     {
         let weak = ui.as_weak();
         let cfg_clone = config_arc.clone();
@@ -314,26 +315,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_add_app_clicked(move || {
             let weak = weak.clone();
             let cfg_clone = cfg_clone.clone();
-            let hwnd_raw = hwnd_clone.lock().unwrap().0 as isize;
-            std::thread::spawn(move || {
-                let hwnd = HWND(hwnd_raw as *mut _);
-                if let Some(path) = apps::pick_application_file(hwnd) {
-                    match apps::add_from_path(&path, None) {
-                        Ok(rec) => {
-                            log!("add_app: added '{}' ({})", rec.name, path.display());
-                            let weak = weak.clone();
-                            let cfg_clone = cfg_clone.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                let Some(ui) = weak.upgrade() else { return };
-                                let mut cfg = cfg_clone.lock().unwrap();
-                                cfg.add_app(rec);
-                                let mut cache = UiModelCache::default();
-                                refresh_grid_model(&ui, &cfg, &mut cache);
-                            });
-                        }
-                        Err(e) => log!("add_app: error: {e}"),
-                    }
+            let hwnd = *hwnd_clone.lock().unwrap();
+            discovery::show_native_add_app_dialog(hwnd, None, move |rec| {
+                let added = {
+                    let mut cfg = cfg_clone.lock().unwrap();
+                    cfg.add_app(rec.clone())
+                };
+                if added {
+                    log!("add_app: added '{}' ({})", rec.name, rec.target);
+                    let weak = weak.clone();
+                    let cfg_clone = cfg_clone.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        let cfg = cfg_clone.lock().unwrap();
+                        let mut cache = UiModelCache::default();
+                        refresh_grid_model(&ui, &cfg, &mut cache);
+                    });
                 }
+                added
             });
         });
     }
@@ -348,7 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let gid_str = target_gid.to_string();
             let weak = weak.clone();
             let cfg_clone = cfg_clone.clone();
-            let hwnd_raw = hwnd_clone.lock().unwrap().0 as isize;
+            let hwnd = *hwnd_clone.lock().unwrap();
 
             if gid_str.is_empty() {
                 // "New Group" button from top bar
@@ -363,28 +362,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 refresh_grid_model(&ui, &cfg, &mut cache);
             } else {
                 // "Add App" button inside an open group modal
-                std::thread::spawn(move || {
-                    let hwnd = HWND(hwnd_raw as *mut _);
-                    if let Some(path) = apps::pick_application_file(hwnd) {
-                        match apps::add_from_path(&path, Some(gid_str.clone())) {
-                            Ok(rec) => {
-                                log!("add_to_group: added '{}' to group {gid_str}", rec.name);
-                                let weak = weak.clone();
-                                let cfg_clone = cfg_clone.clone();
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    let Some(ui) = weak.upgrade() else { return };
-                                    let mut cfg = cfg_clone.lock().unwrap();
-                                    cfg.add_app(rec);
-                                    let mut cache = UiModelCache::default();
-                                    refresh_grid_model(&ui, &cfg, &mut cache);
-                                    if let Some(group) = cfg.groups.iter().find(|g| g.id == gid_str) {
-                                        refresh_group_modal(&ui, &cfg, group, &mut cache);
-                                    }
-                                });
+                discovery::show_native_add_app_dialog(hwnd, Some(gid_str.clone()), move |rec| {
+                    let added = {
+                        let mut cfg = cfg_clone.lock().unwrap();
+                        cfg.add_app(rec.clone())
+                    };
+                    if added {
+                        log!("add_to_group: added '{}' to group {gid_str}", rec.name);
+                        let weak = weak.clone();
+                        let cfg_clone = cfg_clone.clone();
+                        let gid_clone = gid_str.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = weak.upgrade() else { return };
+                            let cfg = cfg_clone.lock().unwrap();
+                            let mut cache = UiModelCache::default();
+                            refresh_grid_model(&ui, &cfg, &mut cache);
+                            if let Some(group) = cfg.groups.iter().find(|g| g.id == gid_clone) {
+                                refresh_group_modal(&ui, &cfg, group, &mut cache);
                             }
-                            Err(e) => log!("add_to_group: error: {e}"),
-                        }
+                        });
                     }
+                    added
                 });
             }
         });

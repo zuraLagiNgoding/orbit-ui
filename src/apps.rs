@@ -52,9 +52,9 @@ pub struct AppPayload {
     pub full_bleed: bool,
 }
 
-struct ComGuard;
+pub(crate) struct ComGuard;
 impl ComGuard {
-    fn init() -> Option<Self> {
+    pub(crate) fn init() -> Option<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
             .ok()
             .ok()
@@ -126,7 +126,7 @@ pub fn refresh_worker(send: impl Fn(Vec<AppPayload>)) {
     crate::cache::save(&list);
 }
 
-fn display_name(item: &IShellItem, kind: SIGDN) -> windows::core::Result<String> {
+pub(crate) fn display_name(item: &IShellItem, kind: SIGDN) -> windows::core::Result<String> {
     unsafe {
         let p = item.GetDisplayName(kind)?;
         let s = p.to_string().unwrap_or_default();
@@ -136,7 +136,7 @@ fn display_name(item: &IShellItem, kind: SIGDN) -> windows::core::Result<String>
 }
 
 /// Non-app entries that commonly appear in "All apps".
-fn is_noise(name: &str, id: &str) -> bool {
+pub(crate) fn is_noise(name: &str, id: &str) -> bool {
     let n = name.to_lowercase();
     let i = id.to_lowercase();
 
@@ -222,7 +222,7 @@ fn enumerate() -> windows::core::Result<Vec<(String, String, IShellItem)>> {
     Ok(out)
 }
 
-fn extract_icon(item: &IShellItem) -> windows::core::Result<(IconData, bool)> {
+pub(crate) fn extract_icon(item: &IShellItem) -> windows::core::Result<(IconData, bool)> {
     unsafe {
         let factory: IShellItemImageFactory = item.cast()?;
         let hbm = factory.GetImage(SIZE { cx: ICON_PX, cy: ICON_PX }, SIIGBF_ICONONLY)?;
@@ -442,6 +442,156 @@ pub fn pick_application_file(owner: windows::Win32::Foundation::HWND) -> Option<
     None
 }
 
+/// Strips trailing `.lnk` or `.exe` extensions (case-insensitive) and `" - Shortcut"` suffixes.
+pub fn strip_file_extensions_and_shortcut_suffix(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_lowercase();
+        if lower.ends_with(".lnk") && s.len() > 4 {
+            s.truncate(s.len() - 4);
+            s = s.trim_end().to_string();
+        } else if lower.ends_with(".exe") && s.len() > 4 {
+            s.truncate(s.len() - 4);
+            s = s.trim_end().to_string();
+        } else if lower.ends_with(" - shortcut") && s.len() > 11 {
+            s.truncate(s.len() - 11);
+            s = s.trim_end().to_string();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Resolves a clean user-facing application name from a `.lnk` shortcut path.
+/// Uses the shortcut filename without `.lnk` (never the shortcut's internal comment/description).
+pub fn resolve_shortcut_display_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cleaned = strip_file_extensions_and_shortcut_suffix(&stem);
+    if cleaned.is_empty() {
+        "Application".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Resolves a clean user-facing application name from an `.exe` path as a fallback.
+/// Uses the executable filename without `.exe` (never the executable's FileDescription metadata).
+pub fn resolve_executable_display_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cleaned = strip_file_extensions_and_shortcut_suffix(&stem);
+    if cleaned.is_empty() {
+        "Application".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Resolves a clean user-facing application name for a packaged / Windows Shell application.
+pub fn resolve_packaged_display_name(shell_name: &str) -> String {
+    let mut s = strip_file_extensions_and_shortcut_suffix(shell_name);
+    // Strip descriptive tagline if formatted like "App Name - Long Descriptive Comment."
+    if let Some(idx) = s.find(" - ") {
+        let prefix = s[..idx].trim();
+        let suffix = s[idx + 3..].trim();
+        if !prefix.is_empty() && (suffix.len() > 24 || suffix.ends_with('.')) {
+            s = prefix.to_string();
+        }
+    }
+    if s.is_empty() {
+        "Application".to_string()
+    } else {
+        s
+    }
+}
+
+/// Resolves a clean user-facing application name from installed application metadata (e.g. Registry DisplayName).
+/// Strips architecture suffixes like `(64-bit)` / `(x64)` and dotted version strings like `24.08` or `v1.2.3`.
+pub fn resolve_installed_display_name(raw_display_name: &str) -> String {
+    let mut s = strip_file_extensions_and_shortcut_suffix(raw_display_name);
+
+    // Strip descriptive tagline if formatted like "App Name - Long Descriptive Comment."
+    if let Some(idx) = s.find(" - ") {
+        let prefix = s[..idx].trim();
+        let suffix = s[idx + 3..].trim();
+        if !prefix.is_empty() && (suffix.len() > 24 || suffix.ends_with('.')) {
+            s = prefix.to_string();
+        }
+    }
+
+    // Repeatedly strip trailing parenthesized architecture / locale tags like "(x64)", "(64-bit)", "(x64 en-US)"
+    loop {
+        let trimmed = s.trim_end();
+        if trimmed.ends_with(')') {
+            if let Some(open) = trimmed.rfind(" (") {
+                let inner = trimmed[open + 2..trimmed.len() - 1].to_lowercase();
+                let is_arch_or_meta = inner.contains("64-bit")
+                    || inner.contains("32-bit")
+                    || inner.contains("64bit")
+                    || inner.contains("32bit")
+                    || inner == "x64"
+                    || inner == "x86"
+                    || inner == "arm64"
+                    || inner.starts_with("x64 ")
+                    || inner.starts_with("x86 ")
+                    || inner.contains("user")
+                    || inner.contains("machine");
+                if is_arch_or_meta && open > 0 {
+                    s = trimmed[..open].trim_end().to_string();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    // Strip trailing standalone architecture token (" x64", " x86", " 64-bit", " 32-bit")
+    for suffix in [" 64-bit", " 32-bit", " x64", " x86"] {
+        if s.len() > suffix.len() && s.to_lowercase().ends_with(suffix) {
+            let new_len = s.len() - suffix.len();
+            s.truncate(new_len);
+            s = s.trim_end().to_string();
+        }
+    }
+
+    // Strip trailing dotted version token (e.g., " 24.08", " v2.47.1", " version 1.2.3")
+    for ver_word in [" version ", " ver "] {
+        if let Some(idx) = s.to_lowercase().rfind(ver_word) {
+            let tail = s[idx + ver_word.len()..].trim();
+            if tail.chars().next().is_some_and(|c| c.is_ascii_digit() || c == 'v' || c == 'V') {
+                let prefix = s[..idx].trim();
+                if !prefix.is_empty() {
+                    s = prefix.to_string();
+                }
+            }
+        }
+    }
+    if let Some(last_space) = s.rfind(' ') {
+        let prefix = s[..last_space].trim();
+        let token = s[last_space + 1..].trim();
+        let token_no_v = token.strip_prefix('v').or_else(|| token.strip_prefix('V')).unwrap_or(token);
+        if !prefix.is_empty()
+            && token_no_v.contains('.')
+            && token_no_v.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && token_no_v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '_')
+        {
+            s = prefix.to_string();
+        }
+    }
+
+    if s.is_empty() {
+        "Application".to_string()
+    } else {
+        s
+    }
+}
+
 pub fn add_from_path(path: &Path, group_id: Option<String>) -> Result<AppRecord, String> {
     let _com = ComGuard::init();
     if !path.exists() {
@@ -464,10 +614,11 @@ pub fn add_from_path(path: &Path, group_id: Option<String>) -> Result<AppRecord,
         }
     };
 
-    let name = if !shortcut_info.description.is_empty() {
-        shortcut_info.description.clone()
+    // Never use shortcut comments (shortcut_info.description) or executable file descriptions as the display title.
+    let name = if is_lnk {
+        resolve_shortcut_display_name(path)
     } else {
-        path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Application".to_string())
+        resolve_executable_display_name(path)
     };
 
     // Extract icon: try shortcut path first, then target path
@@ -479,11 +630,17 @@ pub fn add_from_path(path: &Path, group_id: Option<String>) -> Result<AppRecord,
         Err(e) => return Err(format!("Failed to extract icon for {}: {e}", path.display())),
     };
 
-    // Generate stable ID from path
+    // Generate stable ID from path (incorporating shortcut arguments if non-empty)
     let mut h: u64 = 0xcbf29ce484222325;
     for b in path.to_string_lossy().as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
+    }
+    if !shortcut_info.arguments.trim().is_empty() {
+        for b in shortcut_info.arguments.trim().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
     }
     let app_id = format!("app-{h:012x}");
     let icon_name = crate::cache::icon_file_name(&app_id);
