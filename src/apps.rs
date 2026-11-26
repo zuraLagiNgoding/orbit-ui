@@ -222,10 +222,10 @@ fn enumerate() -> windows::core::Result<Vec<(String, String, IShellItem)>> {
     Ok(out)
 }
 
-pub(crate) fn extract_icon(item: &IShellItem) -> windows::core::Result<(IconData, bool)> {
+pub(crate) fn extract_icon_sized(item: &IShellItem, size_px: i32) -> windows::core::Result<(IconData, bool)> {
     unsafe {
         let factory: IShellItemImageFactory = item.cast()?;
-        let hbm = factory.GetImage(SIZE { cx: ICON_PX, cy: ICON_PX }, SIIGBF_ICONONLY)?;
+        let hbm = factory.GetImage(SIZE { cx: size_px, cy: size_px }, SIIGBF_ICONONLY)?;
         let result = hbitmap_to_rgba(hbm);
         let _ = DeleteObject(HGDIOBJ(hbm.0));
         let mut icon = result.ok_or_else(|| windows::core::Error::from_win32())?;
@@ -235,6 +235,10 @@ pub(crate) fn extract_icon(item: &IShellItem) -> windows::core::Result<(IconData
         }
         Ok((icon, full_bleed))
     }
+}
+
+pub(crate) fn extract_icon(item: &IShellItem) -> windows::core::Result<(IconData, bool)> {
+    extract_icon_sized(item, ICON_PX)
 }
 
 unsafe fn hbitmap_to_rgba(hbm: HBITMAP) -> Option<IconData> {
@@ -347,13 +351,17 @@ fn trim_to_content(icon: IconData) -> IconData {
     IconData { width: side as u32, height: side as u32, rgba: out }
 }
 
-pub fn extract_icon_from_path(path: &Path) -> windows::core::Result<(IconData, bool)> {
+pub fn extract_icon_from_path_sized(path: &Path, size_px: i32) -> windows::core::Result<(IconData, bool)> {
     let _com = ComGuard::init();
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
-        extract_icon(&item)
+        extract_icon_sized(&item, size_px)
     }
+}
+
+pub fn extract_icon_from_path(path: &Path) -> windows::core::Result<(IconData, bool)> {
+    extract_icon_from_path_sized(path, ICON_PX)
 }
 
 pub struct ShortcutInfo {
@@ -664,6 +672,9 @@ pub fn add_from_path(path: &Path, group_id: Option<String>) -> Result<AppRecord,
         icon_file: Some(icon_name),
         full_bleed,
         group_id,
+        grid_col: -1,
+        grid_row: -1,
+        extra: std::collections::HashMap::new(),
     })
 }
 

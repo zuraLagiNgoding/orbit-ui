@@ -9,7 +9,11 @@ static LOG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 pub fn init() {
     let file = crate::cache::data_dir().and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;
-        File::create(dir.join("launcher.log")).ok()
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("launcher.log"))
+            .ok()
     });
     let _ = LOG.set(Mutex::new(file));
 }

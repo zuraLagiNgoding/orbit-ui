@@ -1,5 +1,6 @@
 //! Persistent application, group, and multi-workspace configuration.
 #![allow(dead_code)]
+#![allow(dead_code)]
 //!
 //! Stores the user's curated multi-page home screen layout in
 //! `%LOCALAPPDATA%\GridLauncher\config.json`.
@@ -17,15 +18,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use crate::log;
 use crate::widgets::{
-    DEFAULT_GRID_COLUMNS, StickyChecklistItem, StickyNoteItem, TodoTaskItem, WidgetRecord,
-    WidgetType, clamp_widget_span, compute_app_grid_positions, compute_grid_columns,
-    find_initial_widget_grid_position, generate_widget_entity_id, grid_cell_to_pixel_rect,
-    insert_widget_into_grid_order, now_unix_secs, pixel_pos_to_grid_cell, pixel_size_to_grid_span,
-    registry_entry, resolve_widget_grid_placement, solve_unified_grid_layout,
+    StickyChecklistItem, StickyLineItem, StickyNoteItem, TextSpan, TodoTaskItem, WidgetRecord,
+    WidgetType, advance_reading_pos, clamp_widget_span, compute_app_grid_positions,
+    compute_grid_columns, find_first_free_rect, find_initial_widget_grid_position,
+    generate_widget_entity_id, grid_cell_to_pixel_rect, insert_widget_into_grid_order,
+    mark_rect_occupied, now_unix_secs, parse_line_format, pixel_pos_to_grid_cell, pixel_size_to_grid_span,
+    registry_entry, resolve_widget_grid_placement, widget_cells_overlap_any,
 };
 
 const CONFIG_VERSION: u32 = 4;
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub fn default_grid_coord() -> i32 {
+    -1
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppRecord {
@@ -41,12 +47,72 @@ pub struct AppRecord {
     pub full_bleed: bool,
     #[serde(default)]
     pub group_id: Option<String>, // None = on main home screen, Some = inside a group
+    #[serde(default = "default_grid_coord")]
+    pub grid_col: i32,
+    #[serde(default = "default_grid_coord")]
+    pub grid_row: i32,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl Default for AppRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            target: String::new(),
+            arguments: String::new(),
+            working_dir: String::new(),
+            icon_file: None,
+            full_bleed: false,
+            group_id: None,
+            grid_col: -1,
+            grid_row: -1,
+            extra: std::collections::HashMap::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct GroupRecord {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_grid_coord")]
+    pub grid_col: i32,
+    #[serde(default = "default_grid_coord")]
+    pub grid_row: i32,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl AppRecord {
+    pub fn new_simple(id: &str, name: &str, target: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            target: target.to_string(),
+            arguments: String::new(),
+            working_dir: String::new(),
+            icon_file: None,
+            full_bleed: false,
+            group_id: None,
+            grid_col: -1,
+            grid_row: -1,
+            extra: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl Default for GroupRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            grid_col: -1,
+            grid_row: -1,
+            extra: std::collections::HashMap::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -63,6 +129,8 @@ pub struct WorkspaceRecord {
     pub widgets: Vec<WidgetRecord>,
     #[serde(default)]
     pub grid_order: Vec<String>, // Unified grid ordering: "app:<id>", "group:<id>", or "widget:<id>"
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -79,21 +147,16 @@ pub struct AppDragResolution {
 
 impl WorkspaceRecord {
     pub fn ensure_consistency(&mut self) {
-        let max_widget_col = self
-            .widgets
-            .iter()
-            .map(|w| w.grid_col + w.col_span.max(1))
-            .max()
-            .unwrap_or(DEFAULT_GRID_COLUMNS);
-        let cols = max_widget_col.clamp(DEFAULT_GRID_COLUMNS, 8);
-        let screen_w = if cols > 6 { 1920 } else { 1440 };
+        let area = crate::desktop::target_rect();
+        let screen_w = (area.right - area.left).max(800);
+        let cols = crate::widgets::compute_grid_columns(screen_w);
         self.ensure_consistency_for_grid(cols, screen_w);
     }
 
     pub fn ensure_consistency_for_grid(&mut self, columns: i32, screen_w: i32) {
         normalize_layout(&mut self.apps, &self.groups, &mut self.order);
         let ws_id = self.id.clone();
-        let cols = columns.clamp(4, 8);
+        let cols = crate::widgets::clamp_columns(columns);
         let mut seen_widget_ids = std::collections::HashSet::new();
         self.widgets.retain_mut(|w| {
             if w.id.trim().is_empty() {
@@ -129,30 +192,135 @@ impl WorkspaceRecord {
         self.widgets = placed;
 
         normalize_grid_order(&self.order, &self.widgets, &mut self.grid_order, cols);
-        solve_unified_grid_layout(
-            &self.order,
-            &self.grid_order,
-            &mut self.widgets,
-            cols,
-            screen_w,
-            None,
-        );
+
+        // Sync resolved non-overlapping positions to apps and groups
+        let app_positions = self.compute_app_grid_positions(cols);
+        for (tag, &(c, r)) in self.order.iter().zip(app_positions.iter()) {
+            if let Some(aid) = tag.strip_prefix("app:") {
+                if let Some(app) = self.apps.iter_mut().find(|a| a.id == aid && a.group_id.is_none()) {
+                    app.grid_col = c;
+                    app.grid_row = r;
+                }
+            } else if let Some(gid) = tag.strip_prefix("group:") {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    group.grid_col = c;
+                    group.grid_row = r;
+                }
+            }
+        }
     }
 
     pub fn compute_app_grid_positions(&self, columns: i32) -> Vec<(i32, i32)> {
-        let cols = columns.clamp(4, 8);
-        let mut widgets_clone = self.widgets.clone();
-        let mut grid_order = self.grid_order.clone();
-        normalize_grid_order(&self.order, &widgets_clone, &mut grid_order, cols);
-        solve_unified_grid_layout(
-            &self.order,
-            &grid_order,
-            &mut widgets_clone,
-            cols,
-            1920,
-            None,
-        )
-        .app_positions
+        let cols = crate::widgets::clamp_columns(columns);
+        let mut occupied = std::collections::HashSet::new();
+
+        // 1. Mark visible widget areas as occupied
+        for w in self.widgets.iter().filter(|w| w.visible) {
+            let (cs, rs) = clamp_widget_span(w.widget_type, w.col_span, w.row_span, cols);
+            let c = w.grid_col.clamp(0, (cols - cs).max(0));
+            let r = w.grid_row.max(0);
+            mark_rect_occupied(&mut occupied, c, r, cs, rs);
+        }
+
+        // 2. Identify explicit valid non-overlapping coordinates for top-level items in self.order
+        let mut assigned = std::collections::HashMap::with_capacity(self.order.len());
+        for tag in &self.order {
+            let (col, row) = if let Some(aid) = tag.strip_prefix("app:") {
+                self.apps
+                    .iter()
+                    .find(|a| a.id == aid && a.group_id.is_none())
+                    .map(|a| (a.grid_col, a.grid_row))
+                    .unwrap_or((-1, -1))
+            } else if let Some(gid) = tag.strip_prefix("group:") {
+                self.groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .map(|g| (g.grid_col, g.grid_row))
+                    .unwrap_or((-1, -1))
+            } else {
+                (-1, -1)
+            };
+
+            if col >= 0 && col < cols && row >= 0 && !occupied.contains(&(col, row)) {
+                occupied.insert((col, row));
+                assigned.insert(tag.clone(), (col, row));
+            }
+        }
+
+        // 3. For any unassigned items (legacy -1, out of bounds, or collision), flow into the first free cells
+        let mut min_pos = (0i32, 0i32);
+        let mut result = Vec::with_capacity(self.order.len());
+        for tag in &self.order {
+            if let Some(&pos) = assigned.get(tag) {
+                result.push(pos);
+            } else {
+                let (c, r) = find_first_free_rect(&occupied, min_pos, 1, 1, cols);
+                occupied.insert((c, r));
+                min_pos = advance_reading_pos(r, c, 1, cols);
+                result.push((c, r));
+            }
+        }
+
+        result
+    }
+
+    pub fn move_item_free_grid(
+        &mut self,
+        item_id: &str,
+        target_col: i32,
+        target_row: i32,
+        columns: i32,
+    ) -> bool {
+        let cols = crate::widgets::clamp_columns(columns);
+        if target_col < 0 || target_col >= cols || target_row < 0 {
+            return false;
+        }
+
+        let item_tag = if self.groups.iter().any(|g| g.id == item_id) {
+            format!("group:{item_id}")
+        } else {
+            format!("app:{item_id}")
+        };
+
+        if !self.order.contains(&item_tag) {
+            return false;
+        }
+
+        if widget_cells_overlap_any(&self.widgets, target_col, target_row, 1, 1, None) {
+            return false;
+        }
+
+        let cur_positions = self.compute_app_grid_positions(cols);
+        for (tag, &pos) in self.order.iter().zip(cur_positions.iter()) {
+            if tag != &item_tag && pos == (target_col, target_row) {
+                return false;
+            }
+        }
+
+        if let Some(aid) = item_tag.strip_prefix("app:") {
+            if let Some(app) = self.apps.iter_mut().find(|a| a.id == aid && a.group_id.is_none()) {
+                app.grid_col = target_col;
+                app.grid_row = target_row;
+            } else {
+                return false;
+            }
+        } else if let Some(gid) = item_tag.strip_prefix("group:") {
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
+                group.grid_col = target_col;
+                group.grid_row = target_row;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        let positions = self.compute_app_grid_positions(cols);
+        let mut indexed: Vec<(String, (i32, i32))> = self.order.iter().cloned().zip(positions).collect();
+        indexed.sort_by_key(|(_, (c, r))| (*r, *c));
+        self.order = indexed.into_iter().map(|(tag, _)| tag).collect();
+        normalize_grid_order(&self.order, &self.widgets, &mut self.grid_order, cols);
+        true
     }
 }
 
@@ -174,10 +342,339 @@ pub struct LauncherConfig {
     pub widgets: Vec<WidgetRecord>,
     #[serde(default)]
     pub grid_order: Vec<String>, // Unified grid ordering: "app:<id>", "group:<id>", or "widget:<id>"
+    /// Persistent dock shared by every workspace (not part of any workspace layout).
+    #[serde(default)]
+    pub dock: DockConfig,
+    /// Persistent Dynamic Notch state (alarms, active timer recovery, media/screenshot prefs).
+    #[serde(default)]
+    pub notch: NotchConfig,
+    /// Global Orbit Desktop appearance, glass theme, typography, and grid settings.
+    #[serde(default)]
+    pub settings: DesktopSettings,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
     #[serde(skip)]
     pub active_columns: i32,
     #[serde(skip)]
     pub active_screen_w: i32,
+}
+
+/// Screen edge the persistent dock is attached to.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DockPosition {
+    Top,
+    #[default]
+    Bottom,
+    Left,
+    Right,
+}
+
+impl DockPosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DockPosition::Top => "top",
+            DockPosition::Bottom => "bottom",
+            DockPosition::Left => "left",
+            DockPosition::Right => "right",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top" => Some(DockPosition::Top),
+            "bottom" => Some(DockPosition::Bottom),
+            "left" => Some(DockPosition::Left),
+            "right" => Some(DockPosition::Right),
+            _ => None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Workspace-independent dock of pinned applications.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DockConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub position: DockPosition,
+    /// Pinned apps, in display order. Each is an independent copy of the
+    /// grid record it was pinned from (removing the grid tile keeps the dock entry).
+    #[serde(default)]
+    pub apps: Vec<AppRecord>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self { enabled: true, position: DockPosition::Bottom, apps: Vec::new() }
+    }
+}
+
+/// Persistent alarm entry for Orbit Dynamic Notch.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct NotchAlarmRecord {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub hour: u8,
+    pub minute: u8,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional recurring weekday indices: 0 = Sun, 1 = Mon, ..., 6 = Sat.
+    /// Empty means a one-shot alarm for the next matching local time (or `target_date`).
+    #[serde(default)]
+    pub repeat_days: Vec<u8>,
+    /// Optional explicit local date "YYYY-MM-DD" for a one-shot alarm.
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// Epoch seconds until which a snoozed alarm should fire again.
+    #[serde(default)]
+    pub snooze_until_epoch: Option<u64>,
+    /// Epoch seconds of the last time this alarm fired (prevents duplicate firing).
+    #[serde(default)]
+    pub last_fired_epoch: Option<u64>,
+    /// Optional custom WAV sound path (empty = Windows default alarm sound).
+    #[serde(default)]
+    pub sound_path: String,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Persistent countdown timer recovery state for Orbit Dynamic Notch.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct NotchTimerRecord {
+    #[serde(default)]
+    pub label: String,
+    /// Original configured duration in seconds.
+    #[serde(default)]
+    pub total_secs: u64,
+    /// Absolute UNIX epoch timestamp (ms) when the running timer finishes.
+    #[serde(default)]
+    pub target_epoch_ms: Option<u64>,
+    /// Remaining milliseconds when paused.
+    #[serde(default)]
+    pub remaining_ms_when_paused: Option<u64>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Persistent Dynamic Notch configuration & recoverable state.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct NotchConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub use_24h: bool,
+    #[serde(default = "default_true")]
+    pub show_weekday: bool,
+    #[serde(default)]
+    pub selected_media_session_id: String,
+    #[serde(default)]
+    pub screenshot_dir: String,
+    #[serde(default)]
+    pub sound_path: String,
+    #[serde(default)]
+    pub alarms: Vec<NotchAlarmRecord>,
+    #[serde(default)]
+    pub active_timer: Option<NotchTimerRecord>,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl Default for NotchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_24h: true,
+            show_weekday: true,
+            selected_media_session_id: String::new(),
+            screenshot_dir: String::new(),
+            sound_path: String::new(),
+            alarms: Vec::new(),
+            active_timer: None,
+            extra: std::collections::HashMap::new(),
+        }
+    }
+}
+
+fn default_theme_style() -> String {
+    "true_glass".to_string()
+}
+
+fn default_accent_color() -> String {
+    "cyan".to_string()
+}
+
+fn default_glass_opacity() -> i32 {
+    22
+}
+
+fn default_glass_blur_radius() -> i32 {
+    16
+}
+
+fn default_app_tile_style() -> String {
+    "true_glass".to_string()
+}
+
+fn default_app_tile_opacity() -> i32 {
+    26
+}
+
+fn default_global_font() -> String {
+    "Segoe UI".to_string()
+}
+
+fn default_app_label_size() -> i32 {
+    13
+}
+
+fn default_icon_size() -> i32 {
+    88
+}
+
+fn default_grid_h_gap() -> i32 {
+    52
+}
+
+fn default_grid_v_gap() -> i32 {
+    40
+}
+
+/// Persistent Orbit Desktop appearance, true-glass theme, typography, and grid layout settings.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DesktopSettings {
+    /// UI surface theme: "true_glass", "tinted_glass", "frosted_dark", "midnight_solid"
+    #[serde(default = "default_theme_style")]
+    pub theme_style: String,
+    /// Accent & glass tint palette: "cyan", "violet", "emerald", "rose", "amber", "crystal", "blue"
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
+    /// Surface glass opacity percentage (10..=95)
+    #[serde(default = "default_glass_opacity")]
+    pub glass_opacity: i32,
+    /// Live Gaussian backdrop blur radius in logical pixels (0 = Off, 6..=36)
+    #[serde(default = "default_glass_blur_radius")]
+    pub glass_blur_radius: i32,
+    /// App & group tile appearance: "true_glass", "tinted_glass", "minimal_clear", "frosted_dark", "full_bleed_all"
+    #[serde(default = "default_app_tile_style")]
+    pub app_tile_style: String,
+    /// App tile glass opacity percentage (10..=95)
+    #[serde(default = "default_app_tile_opacity")]
+    pub app_tile_opacity: i32,
+    /// Whether app & group icon plates also render live Gaussian backdrop blur
+    #[serde(default = "default_true")]
+    pub app_tile_blur: bool,
+    /// Whether widget cards also adopt the True Glass / Theme surface styling
+    #[serde(default = "default_true")]
+    pub apply_theme_to_widgets: bool,
+    /// Global font family applied across the entire launcher, widgets, and Dynamic Notch
+    #[serde(default = "default_global_font")]
+    pub global_font_family: String,
+    /// App & folder label font size in logical pixels (10..=16)
+    #[serde(default = "default_app_label_size")]
+    pub app_label_size: i32,
+    /// Show or hide app and folder text labels on the desktop grid
+    #[serde(default = "default_true")]
+    pub show_app_labels: bool,
+    /// 0 = Auto responsive column count, or 4..=12 explicit column count
+    #[serde(default)]
+    pub custom_grid_columns: i32,
+    /// App & group icon plate size in logical pixels (56..=120, default 88)
+    #[serde(default = "default_icon_size")]
+    pub icon_size: i32,
+    /// Horizontal gap between grid cells in logical pixels (20..=96, default 52)
+    #[serde(default = "default_grid_h_gap")]
+    pub grid_h_gap: i32,
+    /// Vertical gap between grid cells in logical pixels (16..=80, default 40)
+    #[serde(default = "default_grid_v_gap")]
+    pub grid_v_gap: i32,
+    /// Launch Orbit automatically at Windows logon
+    #[serde(default = "default_true")]
+    pub autostart_enabled: bool,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            theme_style: default_theme_style(),
+            accent_color: default_accent_color(),
+            glass_opacity: default_glass_opacity(),
+            glass_blur_radius: default_glass_blur_radius(),
+            app_tile_style: default_app_tile_style(),
+            app_tile_opacity: default_app_tile_opacity(),
+            app_tile_blur: true,
+            apply_theme_to_widgets: true,
+            global_font_family: default_global_font(),
+            app_label_size: default_app_label_size(),
+            show_app_labels: true,
+            custom_grid_columns: 0,
+            icon_size: default_icon_size(),
+            grid_h_gap: default_grid_h_gap(),
+            grid_v_gap: default_grid_v_gap(),
+            autostart_enabled: true,
+            extra: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl DesktopSettings {
+    pub fn normalize(&mut self) {
+        if !["true_glass", "tinted_glass", "frosted_dark", "midnight_solid"]
+            .contains(&self.theme_style.as_str())
+        {
+            self.theme_style = default_theme_style();
+        }
+        if !["cyan", "violet", "emerald", "rose", "amber", "crystal", "blue"]
+            .contains(&self.accent_color.as_str())
+        {
+            self.accent_color = default_accent_color();
+        }
+        self.glass_opacity = self.glass_opacity.clamp(10, 95);
+        self.glass_blur_radius = self.glass_blur_radius.clamp(0, 36);
+        if ![
+            "true_glass",
+            "tinted_glass",
+            "minimal_clear",
+            "frosted_dark",
+            "full_bleed_all",
+        ]
+        .contains(&self.app_tile_style.as_str())
+        {
+            self.app_tile_style = default_app_tile_style();
+        }
+        self.app_tile_opacity = self.app_tile_opacity.clamp(10, 95);
+        if self.global_font_family.trim().is_empty() {
+            self.global_font_family = default_global_font();
+        }
+        self.app_label_size = self.app_label_size.clamp(10, 16);
+        if self.custom_grid_columns != 0 {
+            self.custom_grid_columns = self.custom_grid_columns.clamp(4, 12);
+        }
+        self.icon_size = self.icon_size.clamp(56, 120);
+        self.grid_h_gap = self.grid_h_gap.clamp(20, 96);
+        self.grid_v_gap = self.grid_v_gap.clamp(16, 80);
+    }
+}
+
+impl DockConfig {
+    fn contains_target(&self, record: &AppRecord) -> bool {
+        self.apps.iter().any(|a| {
+            !record.target.is_empty()
+                && a.target.eq_ignore_ascii_case(&record.target)
+                && a.arguments.trim().eq_ignore_ascii_case(record.arguments.trim())
+        })
+    }
 }
 
 fn normalize_layout(apps: &mut [AppRecord], groups: &[GroupRecord], order: &mut Vec<String>) {
@@ -244,7 +741,7 @@ fn normalize_grid_order(
     grid_order: &mut Vec<String>,
     columns: i32,
 ) {
-    let cols = columns.clamp(4, 8);
+    let cols = crate::widgets::clamp_columns(columns);
     let valid_items: std::collections::HashSet<&str> = order.iter().map(|s| s.as_str()).collect();
     let valid_widgets: std::collections::HashSet<String> = widgets
         .iter()
@@ -340,12 +837,156 @@ pub fn config_path() -> Option<PathBuf> {
     crate::cache::data_dir().map(|d| d.join("config.json"))
 }
 
+pub fn config_backup_path() -> Option<PathBuf> {
+    crate::cache::data_dir().map(|d| d.join("config.json.bak"))
+}
+
+fn salvage_launcher_config(val: serde_json::Value) -> LauncherConfig {
+    let mut cfg = LauncherConfig::default();
+    let obj = match val.as_object() {
+        Some(o) => o,
+        None => return cfg,
+    };
+
+    if let Some(v) = obj.get("version").and_then(|v| v.as_u64()) {
+        cfg.version = v as u32;
+    }
+    if let Some(s) = obj.get("active_workspace_id").and_then(|v| v.as_str()) {
+        cfg.active_workspace_id = s.to_string();
+    }
+
+    if let Some(ws_arr) = obj.get("workspaces").and_then(|v| v.as_array()) {
+        for ws_val in ws_arr {
+            if let Ok(ws) = serde_json::from_value::<WorkspaceRecord>(ws_val.clone()) {
+                cfg.workspaces.push(ws);
+            } else if let Some(ws_obj) = ws_val.as_object() {
+                // Partial recovery of individual workspace fields
+                let id = ws_obj.get("id").and_then(|v| v.as_str()).unwrap_or("ws-recovered").to_string();
+                let name = ws_obj.get("name").and_then(|v| v.as_str()).unwrap_or("Workspace").to_string();
+                let mut ws = WorkspaceRecord {
+                    id,
+                    name,
+                    apps: Vec::new(),
+                    groups: Vec::new(),
+                    order: Vec::new(),
+                    widgets: Vec::new(),
+                    grid_order: Vec::new(),
+                    extra: std::collections::HashMap::new(),
+                };
+                if let Some(apps_val) = ws_obj.get("apps").and_then(|v| v.as_array()) {
+                    for a_val in apps_val {
+                        if let Ok(app) = serde_json::from_value::<AppRecord>(a_val.clone()) {
+                            ws.apps.push(app);
+                        }
+                    }
+                }
+                if let Some(groups_val) = ws_obj.get("groups").and_then(|v| v.as_array()) {
+                    for g_val in groups_val {
+                        if let Ok(grp) = serde_json::from_value::<GroupRecord>(g_val.clone()) {
+                            ws.groups.push(grp);
+                        }
+                    }
+                }
+                if let Some(widgets_val) = ws_obj.get("widgets").and_then(|v| v.as_array()) {
+                    for w_val in widgets_val {
+                        if let Ok(w) = serde_json::from_value::<WidgetRecord>(w_val.clone()) {
+                            ws.widgets.push(w);
+                        }
+                    }
+                }
+                if let Some(order_val) = ws_obj.get("order").and_then(|v| v.as_array()) {
+                    for item in order_val {
+                        if let Some(s) = item.as_str() {
+                            ws.order.push(s.to_string());
+                        }
+                    }
+                }
+                if let Some(grid_order_val) = ws_obj.get("grid_order").and_then(|v| v.as_array()) {
+                    for item in grid_order_val {
+                        if let Some(s) = item.as_str() {
+                            ws.grid_order.push(s.to_string());
+                        }
+                    }
+                }
+                cfg.workspaces.push(ws);
+            }
+        }
+    }
+
+    if let Some(dock_val) = obj.get("dock") {
+        if let Ok(dock) = serde_json::from_value::<DockConfig>(dock_val.clone()) {
+            cfg.dock = dock;
+        }
+    }
+
+    // If workspaces array was empty or failed, attempt top-level legacy recovery
+    if cfg.workspaces.is_empty() {
+        if let Some(apps_val) = obj.get("apps").and_then(|v| v.as_array()) {
+            for a_val in apps_val {
+                if let Ok(app) = serde_json::from_value::<AppRecord>(a_val.clone()) {
+                    cfg.apps.push(app);
+                }
+            }
+        }
+        if let Some(groups_val) = obj.get("groups").and_then(|v| v.as_array()) {
+            for g_val in groups_val {
+                if let Ok(grp) = serde_json::from_value::<GroupRecord>(g_val.clone()) {
+                    cfg.groups.push(grp);
+                }
+            }
+        }
+        if let Some(widgets_val) = obj.get("widgets").and_then(|v| v.as_array()) {
+            for w_val in widgets_val {
+                if let Ok(w) = serde_json::from_value::<WidgetRecord>(w_val.clone()) {
+                    cfg.widgets.push(w);
+                }
+            }
+        }
+        if let Some(order_val) = obj.get("order").and_then(|v| v.as_array()) {
+            for item in order_val {
+                if let Some(s) = item.as_str() {
+                    cfg.order.push(s.to_string());
+                }
+            }
+        }
+        if let Some(grid_order_val) = obj.get("grid_order").and_then(|v| v.as_array()) {
+            for item in grid_order_val {
+                if let Some(s) = item.as_str() {
+                    cfg.grid_order.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(dock_val) = obj.get("dock") {
+        if let Ok(dock) = serde_json::from_value::<DockConfig>(dock_val.clone()) {
+            cfg.dock = dock;
+        }
+    }
+    if let Some(notch_val) = obj.get("notch") {
+        if let Ok(notch) = serde_json::from_value::<NotchConfig>(notch_val.clone()) {
+            cfg.notch = notch;
+        }
+    }
+    if let Some(settings_val) = obj.get("settings") {
+        if let Ok(settings) = serde_json::from_value::<DesktopSettings>(settings_val.clone()) {
+            cfg.settings = settings;
+        }
+    }
+
+    cfg
+}
+
 pub fn load() -> LauncherConfig {
     let Some(path) = config_path() else { return LauncherConfig::default() };
     if path.exists() {
         if let Ok(text) = fs::read_to_string(&path) {
             match serde_json::from_str::<LauncherConfig>(&text) {
                 Ok(mut cfg) => {
+                    // Always back up the valid configuration before any migration
+                    if let Some(bak) = config_backup_path() {
+                        let _ = fs::copy(&path, bak);
+                    }
                     let migrated = cfg.workspaces.is_empty() || cfg.version < CONFIG_VERSION;
                     cfg.post_deserialize();
                     if migrated {
@@ -354,19 +995,100 @@ pub fn load() -> LauncherConfig {
                     return cfg;
                 }
                 Err(e) => {
-                    log!("config: parse error ({e}), re-seeding");
+                    log!("config: parse error ({e}), attempting backup restoration and resilient salvage");
+                    // Backup the unparseable configuration file safely before anything else
+                    let now = now_unix_secs();
+                    let corrupt_path = path.with_extension(format!("corrupt.{now}.json"));
+                    let _ = fs::copy(&path, &corrupt_path);
+
+                    // 1. Try restoring from config.json.bak
+                    if let Some(bak) = config_backup_path() {
+                        if bak.exists() {
+                            if let Ok(bak_text) = fs::read_to_string(&bak) {
+                                if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&bak_text) {
+                                    log!("config: successfully restored valid layout from config.json.bak");
+                                    cfg.post_deserialize();
+                                    save(&cfg);
+                                    return cfg;
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Resilient partial salvaging from raw JSON value
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        let mut salvaged = salvage_launcher_config(val);
+                        if !salvaged.workspaces.is_empty() || !salvaged.apps.is_empty() || !salvaged.widgets.is_empty() {
+                            log!(
+                                "config: salvaged {} workspaces, {} apps, {} widgets from raw JSON",
+                                salvaged.workspaces.len(),
+                                salvaged.apps.len(),
+                                salvaged.widgets.len()
+                            );
+                            salvaged.post_deserialize();
+                            save(&salvaged);
+                            return salvaged;
+                        }
+                    }
+
+                    log!("config: critical corruption; retaining file and returning safe in-memory layout");
+                    let mut fallback = LauncherConfig::default();
+                    fallback.post_deserialize();
+                    return fallback;
+                }
+            }
+        }
+    } else if let Some(bak) = config_backup_path() {
+        // If config.json doesn't exist but a backup does, restore from backup
+        if bak.exists() {
+            if let Ok(bak_text) = fs::read_to_string(&bak) {
+                if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&bak_text) {
+                    log!("config: restored missing config from config.json.bak");
+                    cfg.post_deserialize();
+                    save(&cfg);
+                    return cfg;
                 }
             }
         }
     }
-    // Seed initial configuration from cache or discovery so user starts with a clean home screen
+
+    // Only seed initial configuration on a pristine first launch where no config existed
     seed_initial()
 }
 
 pub fn save(cfg: &LauncherConfig) {
     static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Never overwrite actual user configuration when running tests or test harnesses
+    if std::env::var("ORBIT_DISABLE_PERSISTENCE").is_ok()
+        || std::env::var("ORBIT_TEST_MODE").is_ok()
+        || std::env::current_exe()
+            .map(|e| {
+                let s = e.to_string_lossy().to_ascii_lowercase();
+                s.contains("deps") || s.contains("test")
+            })
+            .unwrap_or(false)
+    {
+        return;
+    }
+
     let Some(path) = config_path() else { return };
+
+    // Safety guard: refuse to overwrite an existing populated configuration with an empty one
+    if path.exists() {
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() > 10 && cfg.workspaces.is_empty() && cfg.apps.is_empty() {
+                log!("config: safety guard triggered: refusing to overwrite populated configuration with empty layout");
+                return;
+            }
+        }
+        // Create backup of the previous configuration before overwriting
+        if let Some(bak) = config_backup_path() {
+            let _ = fs::copy(&path, bak);
+        }
+    }
+
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -387,34 +1109,92 @@ pub fn save(cfg: &LauncherConfig) {
     }
 }
 
+fn sync_note_legacy(note: &mut StickyNoteItem) {
+    let mut text_lines = Vec::new();
+    let mut chk_items = Vec::new();
+    for l in &note.lines {
+        let prefix = match l.line_type.as_str() {
+            "checklist" => {
+                if l.checked {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            }
+            "bullet" => "â€¢ ",
+            "heading" => "# ",
+            _ => "",
+        };
+        text_lines.push(format!("{prefix}{}", l.text));
+        if l.line_type == "checklist" {
+            chk_items.push(StickyChecklistItem {
+                id: l.id.clone(),
+                text: l.text.clone(),
+                checked: l.checked,
+            });
+        }
+    }
+    note.content = text_lines.join("\n");
+    note.checklist = chk_items;
+}
+
 impl LauncherConfig {
     pub fn effective_columns(&self) -> i32 {
-        if (4..=8).contains(&self.active_columns) {
+        if self.settings.custom_grid_columns >= 4 && self.settings.custom_grid_columns <= 12 {
+            return self.settings.custom_grid_columns;
+        }
+        if (3..=12).contains(&self.active_columns) {
             self.active_columns
         } else {
-            let max_w_col = self
-                .widgets
-                .iter()
-                .map(|w| w.grid_col + w.col_span.max(1))
-                .max()
-                .unwrap_or(DEFAULT_GRID_COLUMNS);
-            max_w_col.clamp(DEFAULT_GRID_COLUMNS, 8)
+            let area = crate::desktop::target_rect();
+            let screen_w = (area.right - area.left).max(800);
+            crate::widgets::compute_grid_columns(screen_w)
         }
+    }
+
+    pub fn sync_active_grid_metrics(&mut self) {
+        self.settings.normalize();
+        let sw = self.effective_screen_w();
+        crate::widgets::set_active_grid_metrics_for_screen(
+            self.settings.icon_size,
+            self.settings.grid_h_gap,
+            self.settings.grid_v_gap,
+            self.settings.custom_grid_columns,
+            sw,
+        );
+        self.active_columns = crate::widgets::compute_grid_columns(sw);
+    }
+
+    pub fn apply_grid_settings_and_reflow(&mut self) {
+        self.sync_active_grid_metrics();
+        let cols = self.effective_columns();
+        let screen_w = self.effective_screen_w();
+        for ws in &mut self.workspaces {
+            ws.ensure_consistency_for_grid(cols, screen_w);
+        }
+        self.load_fields_from_active_workspace();
+        self.flush_save();
     }
 
     pub fn effective_screen_w(&self) -> i32 {
         if self.active_screen_w >= 800 {
             self.active_screen_w
-        } else if self.effective_columns() > 6 {
-            1920
         } else {
-            1440
+            let area = crate::desktop::target_rect();
+            (area.right - area.left).max(800)
         }
     }
 
     /// Called immediately after deserializing from disk to handle v1/v2 -> v3 migration
     /// and populate active workspace mirror fields.
     pub fn post_deserialize(&mut self) {
+        self.settings.normalize();
+        crate::widgets::set_active_grid_metrics(
+            self.settings.icon_size,
+            self.settings.grid_h_gap,
+            self.settings.grid_v_gap,
+            self.settings.custom_grid_columns,
+        );
         if self.workspaces.is_empty() {
             // Migrate legacy single-page configuration into the initial "Home" workspace
             normalize_layout(&mut self.apps, &self.groups, &mut self.order);
@@ -427,6 +1207,7 @@ impl LauncherConfig {
                 order: self.order.clone(),
                 widgets: self.widgets.clone(),
                 grid_order: self.grid_order.clone(),
+                extra: std::collections::HashMap::new(),
             };
             ws.ensure_consistency();
             self.grid_order = ws.grid_order.clone();
@@ -448,6 +1229,21 @@ impl LauncherConfig {
             }
             self.load_fields_from_active_workspace();
         }
+
+        // Ensure Weekday is enabled on Clock widgets so the day of week is visible
+        for ws in &mut self.workspaces {
+            for w in &mut ws.widgets {
+                if w.widget_type == crate::widgets::WidgetType::Clock && !w.clock_config.show_weekday {
+                    w.clock_config.show_weekday = true;
+                }
+            }
+        }
+        for w in &mut self.widgets {
+            if w.widget_type == crate::widgets::WidgetType::Clock && !w.clock_config.show_weekday {
+                w.clock_config.show_weekday = true;
+            }
+        }
+
         self.version = CONFIG_VERSION;
     }
 
@@ -466,6 +1262,7 @@ impl LauncherConfig {
                 order: self.order.clone(),
                 widgets: self.widgets.clone(),
                 grid_order: self.grid_order.clone(),
+                extra: std::collections::HashMap::new(),
             };
             ws.ensure_consistency();
             self.grid_order = ws.grid_order.clone();
@@ -491,6 +1288,9 @@ impl LauncherConfig {
             ws.widgets = self.widgets.clone();
             ws.grid_order = self.grid_order.clone();
             ws.ensure_consistency_for_grid(cols, screen_w);
+            self.apps = ws.apps.clone();
+            self.groups = ws.groups.clone();
+            self.order = ws.order.clone();
             self.widgets = ws.widgets.clone();
             self.grid_order = ws.grid_order.clone();
         }
@@ -526,6 +1326,7 @@ impl LauncherConfig {
             .unwrap_or(0)
     }
 
+    #[allow(dead_code)]
     #[allow(dead_code)]
     pub fn active_workspace(&self) -> Option<&WorkspaceRecord> {
         self.workspaces
@@ -565,6 +1366,7 @@ impl LauncherConfig {
             order: Vec::new(),
             widgets: Vec::new(),
             grid_order: Vec::new(),
+            extra: std::collections::HashMap::new(),
         });
 
         self.active_workspace_id = ws_id.clone();
@@ -734,6 +1536,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     pub fn remove_app(&mut self, app_id: &str) -> bool {
         self.ensure_workspaces_initialized();
         let before = self.apps.len();
@@ -755,6 +1559,9 @@ impl LauncherConfig {
         self.groups.push(GroupRecord {
             id: gid.clone(),
             name: name.to_string(),
+            grid_col: -1,
+            grid_row: -1,
+            extra: std::collections::HashMap::new(),
         });
         self.order.push(format!("group:{gid}"));
         self.sync_fields_to_active_workspace();
@@ -825,6 +1632,59 @@ impl LauncherConfig {
         true
     }
 
+    /// Extracts an application from its group and places it directly into an empty grid cell.
+    pub fn extract_app_from_group_to_cell(
+        &mut self,
+        app_id: &str,
+        target_col: i32,
+        target_row: i32,
+        columns: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let cols = crate::widgets::clamp_columns(columns);
+        if target_col < 0 || target_col >= cols || target_row < 0 {
+            return false;
+        }
+
+        // Verify cell does not collide with any widget
+        if widget_cells_overlap_any(&self.widgets, target_col, target_row, 1, 1, None) {
+            return false;
+        }
+
+        // Verify cell does not collide with any other top-level app or group
+        let active_idx = self.active_workspace_index();
+        let cur_positions = self.workspaces[active_idx].compute_app_grid_positions(cols);
+        for &pos in &cur_positions {
+            if pos == (target_col, target_row) {
+                return false;
+            }
+        }
+
+        let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id) else {
+            return false;
+        };
+
+        // Extract from group and assign free grid cell coordinates
+        app.group_id = None;
+        app.grid_col = target_col;
+        app.grid_row = target_row;
+
+        let tag = format!("app:{app_id}");
+        self.order.retain(|t| t != &tag);
+        self.order.push(tag);
+
+        self.sync_fields_to_active_workspace();
+        let positions = self.workspaces[active_idx].compute_app_grid_positions(cols);
+        let mut indexed: Vec<(String, (i32, i32))> = self.order.iter().cloned().zip(positions).collect();
+        indexed.sort_by_key(|(_, (c, r))| (*r, *c));
+        self.order = indexed.into_iter().map(|(tag, _)| tag).collect();
+        normalize_grid_order(&self.order, &self.widgets, &mut self.grid_order, cols);
+
+        self.ensure_consistency();
+        save(self);
+        true
+    }
+
     /// Reorders applications within a group.
     pub fn reorder_apps_in_group(&mut self, group_id: &str, from_idx: usize, to_idx: usize) -> bool {
         self.ensure_workspaces_initialized();
@@ -856,6 +1716,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     /// Reorders items in `self.order` from `from_index` to `to_index`.
     pub fn reorder_items(&mut self, from_index: usize, to_index: usize) -> bool {
         self.ensure_workspaces_initialized();
@@ -882,7 +1744,109 @@ impl LauncherConfig {
             self.grid_order.insert(insert_pos, item_tag);
         }
 
+        // Reflow affected items in the new order around widgets
+        let start_idx = from_index.min(to_index);
+        for tag in &self.order[start_idx..] {
+            if let Some(aid) = tag.strip_prefix("app:") {
+                if let Some(app) = self.apps.iter_mut().find(|a| a.id == aid && a.group_id.is_none()) {
+                    app.grid_col = -1;
+                    app.grid_row = -1;
+                }
+            } else if let Some(gid) = tag.strip_prefix("group:") {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    group.grid_col = -1;
+                    group.grid_row = -1;
+                }
+            }
+        }
         self.sync_fields_to_active_workspace();
+        let cols = self.effective_columns();
+        let screen_w = self.effective_screen_w();
+        let active_ws_idx = self.active_workspace_index();
+        if let Some(ws) = self.workspaces.get_mut(active_ws_idx) {
+            ws.ensure_consistency_for_grid(cols, screen_w);
+        }
+        self.load_fields_from_active_workspace();
+        save(self);
+        true
+    }
+
+    /// Moves an application item or group folder freely to an unoccupied grid cell `(target_col, target_row)`.
+    /// Leaves valid empty grid cells intact and rejects destinations outside grid bounds or overlapping occupied cells.
+    pub fn move_item_free_grid(
+        &mut self,
+        item_id: &str,
+        target_col: i32,
+        target_row: i32,
+        columns: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let active_idx = self.active_workspace_index();
+        self.sync_fields_to_active_workspace();
+        let ok = self.workspaces[active_idx].move_item_free_grid(item_id, target_col, target_row, columns);
+        if ok {
+            self.load_fields_from_active_workspace();
+            save(self);
+        }
+        ok
+    }
+
+    /// Moves an application item from the active workspace to `target_workspace_index` at a free grid cell `(target_col, target_row)`.
+    pub fn move_app_to_workspace_grid(
+        &mut self,
+        app_id: &str,
+        target_workspace_index: usize,
+        target_col: i32,
+        target_row: i32,
+        columns: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let cols = crate::widgets::clamp_columns(columns);
+        if target_col < 0 || target_col >= cols || target_row < 0 {
+            return false;
+        }
+        let src_ws_idx = self.active_workspace_index();
+        if target_workspace_index >= self.workspaces.len() || src_ws_idx == target_workspace_index {
+            return false;
+        }
+
+        let target_ws = &self.workspaces[target_workspace_index];
+        if widget_cells_overlap_any(&target_ws.widgets, target_col, target_row, 1, 1, None) {
+            return false;
+        }
+        let target_positions = target_ws.compute_app_grid_positions(cols);
+        for &pos in &target_positions {
+            if pos == (target_col, target_row) {
+                return false;
+            }
+        }
+
+        let app_tag = format!("app:{app_id}");
+        let Some(pos) = self.workspaces[src_ws_idx].apps.iter().position(|a| a.id == app_id) else {
+            return false;
+        };
+        let mut app = self.workspaces[src_ws_idx].apps.remove(pos);
+        app.group_id = None;
+        app.grid_col = target_col;
+        app.grid_row = target_row;
+        self.workspaces[src_ws_idx].order.retain(|t| t != &app_tag);
+        self.workspaces[src_ws_idx].grid_order.retain(|t| t != &app_tag);
+
+        self.workspaces[target_workspace_index].apps.push(app);
+        self.workspaces[target_workspace_index].order.push(app_tag);
+        let positions = self.workspaces[target_workspace_index].compute_app_grid_positions(cols);
+        let mut indexed: Vec<(String, (i32, i32))> = self.workspaces[target_workspace_index].order.iter().cloned().zip(positions).collect();
+        indexed.sort_by_key(|(_, (c, r))| (*r, *c));
+        self.workspaces[target_workspace_index].order = indexed.into_iter().map(|(tag, _)| tag).collect();
+        let target_ws = &mut self.workspaces[target_workspace_index];
+        normalize_grid_order(
+            &target_ws.order,
+            &target_ws.widgets,
+            &mut target_ws.grid_order,
+            cols,
+        );
+
+        self.load_fields_from_active_workspace();
         save(self);
         true
     }
@@ -923,7 +1887,28 @@ impl LauncherConfig {
             .cloned()
             .collect();
 
+        // Reflow coordinates in new order around widgets
+        for tag in &self.order {
+            if let Some(aid) = tag.strip_prefix("app:") {
+                if let Some(app) = self.apps.iter_mut().find(|a| a.id == aid && a.group_id.is_none()) {
+                    app.grid_col = -1;
+                    app.grid_row = -1;
+                }
+            } else if let Some(gid) = tag.strip_prefix("group:") {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    group.grid_col = -1;
+                    group.grid_row = -1;
+                }
+            }
+        }
         self.sync_fields_to_active_workspace();
+        let cols = self.effective_columns();
+        let screen_w = self.effective_screen_w();
+        let active_ws_idx = self.active_workspace_index();
+        if let Some(ws) = self.workspaces.get_mut(active_ws_idx) {
+            ws.ensure_consistency_for_grid(cols, screen_w);
+        }
+        self.load_fields_from_active_workspace();
         save(self);
         true
     }
@@ -1063,7 +2048,7 @@ impl LauncherConfig {
         screen_w: i32,
     ) -> bool {
         self.ensure_workspaces_initialized();
-        let cols = columns.clamp(4, 8);
+        let cols = crate::widgets::clamp_columns(columns);
         let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
             return false;
         };
@@ -1111,6 +2096,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     /// Repositions a widget on the active workspace from pixel coordinates, snapping to the unified home screen grid.
     pub fn move_widget(
         &mut self,
@@ -1136,7 +2123,7 @@ impl LauncherConfig {
         screen_w: i32,
     ) -> bool {
         self.ensure_workspaces_initialized();
-        let cols = columns.clamp(4, 8);
+        let cols = crate::widgets::clamp_columns(columns);
         let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
             return false;
         };
@@ -1179,6 +2166,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     /// Resizes a widget on the active workspace from pixel dimensions, snapping to the unified home screen grid.
     pub fn resize_widget(
         &mut self,
@@ -1209,7 +2198,7 @@ impl LauncherConfig {
         screen_w: i32,
     ) -> bool {
         self.ensure_consistency();
-        let cols = columns.clamp(4, 8);
+        let cols = crate::widgets::clamp_columns(columns);
         let src_ws_idx = self.active_workspace_index();
         if target_workspace_index >= self.workspaces.len() || src_ws_idx == target_workspace_index {
             return false;
@@ -1280,7 +2269,7 @@ impl LauncherConfig {
     /// or window width changes (e.g. window resize or DPI change), ensuring all widgets stay
     /// within `[0 .. columns)` without overlapping.
     pub fn recalculate_grid_for_columns(&mut self, columns: i32, screen_w: i32) {
-        let cols = columns.clamp(4, 8);
+        let cols = crate::widgets::clamp_columns(columns);
         self.sync_fields_to_active_workspace();
         for ws in &mut self.workspaces {
             ws.ensure_consistency_for_grid(cols, screen_w);
@@ -1325,6 +2314,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     pub fn remove_widget_current_image(&mut self, widget_id: &str) -> bool {
         self.ensure_workspaces_initialized();
         let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
@@ -1340,6 +2331,8 @@ impl LauncherConfig {
         save(self);
         true
     }
+
+
 
     pub fn step_widget_image(&mut self, widget_id: &str, delta: i32) -> bool {
         self.ensure_workspaces_initialized();
@@ -1358,6 +2351,58 @@ impl LauncherConfig {
         true
     }
 
+
+
+    /// Stores the pan / zoom framing of the current image of an Image widget.
+    pub fn set_widget_image_cover_transform(&mut self, widget_id: &str, zoom: f32, offset_x: f32, offset_y: f32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let Some(path) = w.image_config.current_image_path().map(str::to_string) else {
+            return false;
+        };
+        let t = crate::widgets::CoverTransform { zoom, offset_x, offset_y }.normalized();
+        if t == crate::widgets::CoverTransform::default() {
+            w.image_config.cover_transforms.remove(&path);
+        } else {
+            w.image_config.cover_transforms.insert(path, t);
+        }
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    /// Resizes a widget to an explicit grid rectangle (edge / corner resize that
+    /// moves the left or top edge). Falls back to a span-only resize when the
+    /// rectangle is out of bounds or overlaps another widget.
+    pub fn resize_widget_grid_rect(
+        &mut self,
+        widget_id: &str,
+        col: i32,
+        row: i32,
+        col_span: i32,
+        row_span: i32,
+        columns: i32,
+        screen_w: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let cols = crate::widgets::clamp_columns(columns);
+        let Some(idx) = self.widgets.iter().position(|w| w.id == widget_id) else {
+            return false;
+        };
+        let (cs, rs) = crate::widgets::clamp_widget_span(self.widgets[idx].widget_type, col_span, row_span, cols);
+        let fits = col >= 0
+            && row >= 0
+            && col + cs <= cols
+            && !crate::widgets::widget_cells_overlap_any(&self.widgets, col, row, cs, rs, Some(widget_id));
+        if fits {
+            self.widgets[idx].grid_col = col;
+            self.widgets[idx].grid_row = row;
+        }
+        self.resize_widget_grid(widget_id, cs, rs, cols, screen_w)
+    }
+
     pub fn set_widget_image_display_mode(&mut self, widget_id: &str, mode: &str) -> bool {
         self.ensure_workspaces_initialized();
         let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
@@ -1374,6 +2419,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     pub fn toggle_widget_slideshow(&mut self, widget_id: &str) -> bool {
         self.ensure_workspaces_initialized();
         let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
@@ -1384,6 +2431,8 @@ impl LauncherConfig {
         save(self);
         true
     }
+
+
 
     pub fn cycle_widget_slideshow_interval(&mut self, widget_id: &str) -> bool {
         self.ensure_workspaces_initialized();
@@ -1401,6 +2450,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     // --- Sticky Notes Widget Mutations ---
 
     pub fn add_sticky_note(&mut self, widget_id: &str) -> Option<String> {
@@ -1413,14 +2464,18 @@ impl LauncherConfig {
             .get(w.sticky_config.active_note_index)
             .map(|n| n.color.clone())
             .unwrap_or_else(|| "yellow".to_string());
-        let note = StickyNoteItem {
+        let mut note = StickyNoteItem {
             id: generate_widget_entity_id("note", &format!("Note {next_num}")),
             title: format!("Note {next_num}"),
             content: String::new(),
             color: current_color,
             format_mode: "text".to_string(),
             checklist: Vec::new(),
+            lines: vec![StickyLineItem::default()],
         };
+        if let Some(first) = note.lines.first_mut() {
+            first.id = generate_widget_entity_id("line", &format!("{}_0", note.id));
+        }
         let nid = note.id.clone();
         w.sticky_config.notes.push(note);
         w.sticky_config.active_note_index = w.sticky_config.notes.len() - 1;
@@ -1434,7 +2489,7 @@ impl LauncherConfig {
         let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
             return false;
         };
-        if note_index >= w.sticky_config.notes.len() {
+        if w.sticky_config.notes.len() <= 1 || note_index >= w.sticky_config.notes.len() {
             return false;
         }
         w.sticky_config.notes.remove(note_index);
@@ -1443,6 +2498,8 @@ impl LauncherConfig {
         save(self);
         true
     }
+
+
 
     pub fn select_sticky_note(&mut self, widget_id: &str, note_index: usize) -> bool {
         self.ensure_workspaces_initialized();
@@ -1457,6 +2514,39 @@ impl LauncherConfig {
         save(self);
         true
     }
+
+
+
+    pub fn cycle_sticky_note(&mut self, widget_id: &str, forward: bool) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let count = w.sticky_config.notes.len();
+        if count <= 1 {
+            return false;
+        }
+        let cur = w.sticky_config.active_note_index;
+        if forward {
+            if cur + 1 < count {
+                w.sticky_config.active_note_index = cur + 1;
+            } else {
+                return false;
+            }
+        } else {
+            if cur > 0 {
+                w.sticky_config.active_note_index = cur - 1;
+            } else {
+                return false;
+            }
+        }
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
 
     /// Updates the active note's title and content. If `save_now` is false, updates
     /// in-memory state immediately and defers disk write to the debounced flush timer.
@@ -1478,6 +2568,28 @@ impl LauncherConfig {
                 note.title = title.trim().to_string();
             }
             note.content = content.to_string();
+            // Re-sync lines from content
+            note.lines.clear();
+            for (l_idx, line) in note.content.lines().enumerate() {
+                let trimmed = line.trim();
+                let (l_type, l_text, chk, b, it, und) = parse_line_format(trimmed);
+                let mut item = StickyLineItem {
+                    id: generate_widget_entity_id("line", &format!("{}_{}", note.id, l_idx)),
+                    line_type: l_type,
+                    text: l_text,
+                    spans: Vec::new(),
+                    checked: chk,
+                    bold: b,
+                    italic: it,
+                    underline: und,
+                };
+                item.normalize();
+                note.lines.push(item);
+            }
+            if note.lines.is_empty() {
+                note.lines.push(StickyLineItem::default());
+            }
+            sync_note_legacy(note);
             self.sync_fields_to_active_workspace();
             if save_now {
                 save(self);
@@ -1486,6 +2598,302 @@ impl LauncherConfig {
         } else {
             false
         }
+    }
+
+    pub fn update_sticky_line_text_structural(
+        &mut self,
+        widget_id: &str,
+        line_id: &str,
+        text: &str,
+        save_now: bool,
+    ) -> Option<bool> {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return None;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            if let Some(line) = note.lines.iter_mut().find(|l| l.id == line_id) {
+                let prev_type = line.line_type.clone();
+                let prev_checked = line.checked;
+                let prev_bold = line.bold;
+
+                let trimmed = text.trim();
+                if trimmed.starts_with("[ ] ") {
+                    line.line_type = "checklist".to_string();
+                    line.text = trimmed[4..].to_string();
+                    line.checked = false;
+                } else if trimmed.starts_with("[x] ") || trimmed.starts_with("[X] ") {
+                    line.line_type = "checklist".to_string();
+                    line.text = trimmed[4..].to_string();
+                    line.checked = true;
+                } else if trimmed.starts_with("â€¢ ") {
+                    line.line_type = "bullet".to_string();
+                    line.text = trimmed[3..].to_string();
+                } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                    line.line_type = "bullet".to_string();
+                    line.text = trimmed[2..].to_string();
+                } else if trimmed.starts_with("# ") {
+                    line.line_type = "heading".to_string();
+                    line.text = trimmed[2..].to_string();
+                    line.bold = true;
+                } else if trimmed.len() >= 3
+                    && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && trimmed.contains(". ")
+                {
+                    if let Some(pos) = trimmed.find(". ") {
+                        if trimmed[..pos].chars().all(|c| c.is_ascii_digit()) {
+                            line.line_type = "numbered".to_string();
+                            line.text = trimmed[pos + 2..].to_string();
+                        } else {
+                            line.text = text.to_string();
+                        }
+                    } else {
+                        line.text = text.to_string();
+                    }
+                } else {
+                    line.text = text.to_string();
+                }
+
+                if line.spans.len() <= 1 {
+                    line.spans = vec![TextSpan {
+                        text: line.text.clone(),
+                        bold: line.bold,
+                        italic: line.italic,
+                        underline: line.underline,
+                    }];
+                } else {
+                    line.normalize();
+                }
+
+                let structural_change = line.line_type != prev_type
+                    || line.checked != prev_checked
+                    || line.bold != prev_bold;
+
+                sync_note_legacy(note);
+                self.sync_fields_to_active_workspace();
+                if save_now {
+                    save(self);
+                }
+                return Some(structural_change);
+            }
+        }
+        None
+    }
+
+    pub fn update_sticky_line_text(
+        &mut self,
+        widget_id: &str,
+        line_id: &str,
+        text: &str,
+        save_now: bool,
+    ) -> bool {
+        self.update_sticky_line_text_structural(widget_id, line_id, text, save_now).is_some()
+    }
+
+    pub fn toggle_sticky_line_check(&mut self, widget_id: &str, line_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        if let Some(note) = w.sticky_config.notes.get_mut(idx) {
+            if let Some(line) = note.lines.iter_mut().find(|l| l.id == line_id) {
+                line.checked = !line.checked;
+                sync_note_legacy(note);
+                self.sync_fields_to_active_workspace();
+                save(self);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn insert_sticky_line(
+        &mut self,
+        widget_id: &str,
+        after_line_id: &str,
+        line_type: &str,
+    ) -> Option<String> {
+        self.ensure_workspaces_initialized();
+        let w = self.widgets.iter_mut().find(|w| w.id == widget_id)?;
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        let note = w.sticky_config.notes.get_mut(idx)?;
+        let new_id = generate_widget_entity_id("line", "line");
+        let new_line = StickyLineItem {
+            id: new_id.clone(),
+            line_type: if line_type.is_empty() {
+                "paragraph".to_string()
+            } else {
+                line_type.to_string()
+            },
+            text: String::new(),
+            spans: Vec::new(),
+            checked: false,
+            bold: line_type == "heading",
+            italic: false,
+            underline: false,
+        };
+        if after_line_id.is_empty() {
+            note.lines.push(new_line);
+        } else if let Some(pos) = note.lines.iter().position(|l| l.id == after_line_id) {
+            note.lines.insert(pos + 1, new_line);
+        } else {
+            note.lines.push(new_line);
+        }
+        sync_note_legacy(note);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        Some(new_id)
+    }
+
+    pub fn delete_sticky_line_with_prev(&mut self, widget_id: &str, line_id: &str) -> Option<String> {
+        self.ensure_workspaces_initialized();
+        let w = self.widgets.iter_mut().find(|w| w.id == widget_id)?;
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        let note = w.sticky_config.notes.get_mut(idx)?;
+        if note.lines.len() <= 1 {
+            let first = note.lines.first_mut()?;
+            first.text.clear();
+            first.line_type = "paragraph".to_string();
+            first.checked = false;
+            first.bold = false;
+            first.italic = false;
+            first.underline = false;
+            let id = first.id.clone();
+            sync_note_legacy(note);
+            self.sync_fields_to_active_workspace();
+            save(self);
+            return Some(id);
+        }
+        let pos = note.lines.iter().position(|l| l.id == line_id)?;
+        let prev_id = if pos > 0 {
+            note.lines.get(pos - 1).map(|l| l.id.clone())
+        } else {
+            note.lines.get(1).map(|l| l.id.clone())
+        };
+        note.lines.remove(pos);
+        sync_note_legacy(note);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        prev_id
+    }
+
+    pub fn delete_sticky_line(&mut self, widget_id: &str, line_id: &str) -> bool {
+        self.delete_sticky_line_with_prev(widget_id, line_id).is_some()
+    }
+
+    pub fn set_sticky_line_format_range(
+        &mut self,
+        widget_id: &str,
+        line_id: &str,
+        format: &str,
+        start_byte: i32,
+        end_byte: i32,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.sticky_config.normalize();
+        let idx = w.sticky_config.active_note_index;
+        let Some(note) = w.sticky_config.notes.get_mut(idx) else {
+            return false;
+        };
+        let line = if !line_id.is_empty() {
+            note.lines.iter_mut().find(|l| l.id == line_id)
+        } else {
+            note.lines.first_mut()
+        };
+        let Some(line) = line else {
+            return false;
+        };
+
+        match format {
+            "bullet" => {
+                line.line_type = if line.line_type == "bullet" {
+                    "paragraph".to_string()
+                } else {
+                    "bullet".to_string()
+                };
+            }
+            "numbered" => {
+                line.line_type = if line.line_type == "numbered" {
+                    "paragraph".to_string()
+                } else {
+                    "numbered".to_string()
+                };
+            }
+            "checklist" => {
+                line.line_type = if line.line_type == "checklist" {
+                    "paragraph".to_string()
+                } else {
+                    "checklist".to_string()
+                };
+            }
+            "heading" => {
+                if line.line_type == "heading" {
+                    line.line_type = "paragraph".to_string();
+                    line.bold = false;
+                } else {
+                    line.line_type = "heading".to_string();
+                    line.bold = true;
+                }
+            }
+            "paragraph" => {
+                line.line_type = "paragraph".to_string();
+                line.checked = false;
+            }
+            "bold" | "italic" | "underline" => {
+                let sel_min = start_byte.min(end_byte).max(0) as usize;
+                let sel_max = start_byte.max(end_byte).max(0) as usize;
+                let text_len = line.text.len();
+                let sel_min = sel_min.min(text_len);
+                let sel_max = sel_max.min(text_len);
+
+                if sel_min < sel_max {
+                    line.apply_inline_format_to_range(format, sel_min, sel_max);
+                } else if text_len == 0 {
+                    // Empty line: toggles the line inline format attribute for subsequent typing
+                    match format {
+                        "bold" => line.bold = !line.bold,
+                        "italic" => line.italic = !line.italic,
+                        "underline" => line.underline = !line.underline,
+                        _ => {}
+                    }
+                } else {
+                    // Requirement 2.A: Selection-free formatting must NOT format existing unselected text
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+
+        sync_note_legacy(note);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn set_sticky_line_format(
+        &mut self,
+        widget_id: &str,
+        line_id: &str,
+        format: &str,
+    ) -> bool {
+        self.ensure_workspaces_initialized();
+        let text_len = self.widgets.iter().find(|w| w.id == widget_id)
+            .and_then(|w| w.sticky_config.notes.get(w.sticky_config.active_note_index))
+            .and_then(|n| if !line_id.is_empty() { n.lines.iter().find(|l| l.id == line_id) } else { n.lines.first() })
+            .map(|l| l.text.len() as i32)
+            .unwrap_or(0);
+        self.set_sticky_line_format_range(widget_id, line_id, format, 0, text_len)
     }
 
     pub fn set_sticky_note_color(&mut self, widget_id: &str, color: &str) -> bool {
@@ -1519,17 +2927,17 @@ impl LauncherConfig {
                 "checklist" => "checklist",
                 _ => "text",
             };
-            // When switching to bullets, prefix non-empty lines with "• " if not already prefixed
+            // When switching to bullets, prefix non-empty lines with "ΓÇó " if not already prefixed
             if target_mode == "bullets" && !note.content.trim().is_empty() {
                 let formatted: Vec<String> = note
                     .content
                     .lines()
                     .map(|line| {
                         let t = line.trim_start();
-                        if t.is_empty() || t.starts_with("• ") || t.starts_with("- ") {
+                        if t.is_empty() || t.starts_with("ΓÇó ") || t.starts_with("- ") {
                             line.to_string()
                         } else {
-                            format!("• {t}")
+                            format!("ΓÇó {t}")
                         }
                     })
                     .collect();
@@ -1619,6 +3027,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     pub fn toggle_clock_seconds(&mut self, widget_id: &str) -> bool {
         self.ensure_workspaces_initialized();
         let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
@@ -1630,6 +3040,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     pub fn toggle_clock_weekday(&mut self, widget_id: &str) -> bool {
         self.ensure_workspaces_initialized();
         let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
@@ -1640,6 +3052,8 @@ impl LauncherConfig {
         save(self);
         true
     }
+
+
 
     pub fn cycle_clock_date_format(&mut self, widget_id: &str) -> bool {
         self.ensure_workspaces_initialized();
@@ -1655,6 +3069,173 @@ impl LauncherConfig {
         save(self);
         true
     }
+
+
+
+    pub fn toggle_clock_transparent_bg(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.transparent_bg = !w.clock_config.transparent_bg;
+        w.clock_config.bg_mode = if w.clock_config.transparent_bg {
+            "transparent".to_string()
+        } else {
+            "solid".to_string()
+        };
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn set_clock_alignment(&mut self, widget_id: &str, alignment: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        if ["left", "center", "right"].contains(&alignment) {
+            w.clock_config.alignment = alignment.to_string();
+            self.sync_fields_to_active_workspace();
+            save(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn adjust_clock_size(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.clock_size = (w.clock_config.clock_size + delta).clamp(18, 96);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn adjust_clock_date_size(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.date_size = (w.clock_config.date_size + delta).clamp(9, 36);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn adjust_clock_weekday_size(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.weekday_size = (w.clock_config.weekday_size + delta).clamp(9, 32);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn adjust_clock_line_height(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.line_height = (w.clock_config.line_height + delta).clamp(0, 24);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn adjust_clock_weight(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.clock_weight = step_font_weight(w.clock_config.clock_weight, delta);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn adjust_clock_date_weight(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.date_weight = step_font_weight(w.clock_config.date_weight, delta);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn adjust_clock_weekday_weight(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.weekday_weight = step_font_weight(w.clock_config.weekday_weight, delta);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn set_clock_bg_mode(&mut self, widget_id: &str, mode: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let valid_mode = match mode {
+            "transparent" => "transparent",
+            _ => "solid",
+        };
+        w.clock_config.bg_mode = valid_mode.to_string();
+        w.clock_config.transparent_bg = valid_mode == "transparent";
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn cycle_clock_font_family(&mut self, widget_id: &str, delta: i32) -> Option<String> {
+        self.ensure_workspaces_initialized();
+        let w = self.widgets.iter_mut().find(|w| w.id == widget_id)?;
+        let next_font = crate::fonts::cycle_font_family(&w.clock_config.font_family, delta);
+        w.clock_config.font_family = next_font.clone();
+        self.sync_fields_to_active_workspace();
+        save(self);
+        Some(next_font)
+    }
+
+    pub fn set_clock_font_family(&mut self, widget_id: &str, family: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.clock_config.font_family = crate::fonts::resolve_font_family(family);
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
 
     // --- To-do List Widget Mutations ---
 
@@ -1783,6 +3364,8 @@ impl LauncherConfig {
         true
     }
 
+
+
     pub fn cycle_todo_task_priority(&mut self, widget_id: &str, task_id: &str) -> bool {
         self.ensure_workspaces_initialized();
         let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
@@ -1840,9 +3423,180 @@ impl LauncherConfig {
         }
     }
 
+    pub fn toggle_ai_monitor_settings(&mut self, widget_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        w.ai_monitor_config.show_settings = !w.ai_monitor_config.show_settings;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+    pub fn toggle_ai_monitor_provider(&mut self, widget_id: &str, provider_id: &str) -> bool {
+        self.ensure_workspaces_initialized();
+        let is_enabled = {
+            let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+                return false;
+            };
+            w.ai_monitor_config.toggle_provider(provider_id);
+            w.ai_monitor_config.is_provider_enabled(provider_id)
+        };
+        self.sync_fields_to_active_workspace();
+        save(self);
+        crate::ai_monitor::set_provider_enabled(provider_id, is_enabled);
+        true
+    }
+
+    pub fn get_all_disabled_providers(&self) -> Vec<String> {
+        let mut disabled = Vec::new();
+        for w in &self.widgets {
+            if w.widget_type == crate::widgets::WidgetType::AiAgentMonitor {
+                for p in &w.ai_monitor_config.disabled_providers {
+                    if !disabled.iter().any(|d: &String| d.eq_ignore_ascii_case(p)) {
+                        disabled.push(p.clone());
+                    }
+                }
+            }
+        }
+        disabled
+    }
+
     pub fn flush_save(&mut self) {
         self.sync_fields_to_active_workspace();
         save(self);
+    }
+
+    // -----------------------------------------------------------------
+    // Persistent Dock Operations (shared across all workspaces)
+    // -----------------------------------------------------------------
+
+    pub fn find_dock_app(&self, dock_app_id: &str) -> Option<&AppRecord> {
+        self.dock.apps.iter().find(|a| a.id == dock_app_id)
+    }
+
+    pub fn is_app_pinned_to_dock(&self, app_id: &str) -> bool {
+        self.find_app(app_id).is_some_and(|a| self.dock.contains_target(a))
+    }
+
+    /// Pins a copy of the grid app `app_id` to the dock, inserted at `index`
+    /// (appended when out of range). Returns false when the app is unknown
+    /// or the same target is already pinned.
+    pub fn pin_app_to_dock(&mut self, app_id: &str, index: i32) -> bool {
+        let Some(src) = self.find_app(app_id).cloned() else { return false };
+        if self.dock.contains_target(&src) {
+            return false;
+        }
+        let rec = AppRecord {
+            id: generate_unique_id("dock", &src.name),
+            group_id: None,
+            grid_col: -1,
+            grid_row: -1,
+            ..src
+        };
+        let len = self.dock.apps.len();
+        let at = if index < 0 || index as usize > len { len } else { index as usize };
+        self.dock.apps.insert(at, rec);
+        self.flush_save();
+        true
+    }
+
+    /// Unpins the dock entry whose source target matches the grid app `app_id`.
+    pub fn unpin_grid_app_from_dock(&mut self, app_id: &str) -> bool {
+        let Some(src) = self.find_app(app_id).cloned() else { return false };
+        let before = self.dock.apps.len();
+        self.dock.apps.retain(|a| {
+            !(a.target.eq_ignore_ascii_case(&src.target)
+                && a.arguments.trim().eq_ignore_ascii_case(src.arguments.trim()))
+        });
+        if self.dock.apps.len() != before {
+            self.flush_save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_dock_app(&mut self, dock_app_id: &str) -> bool {
+        let before = self.dock.apps.len();
+        self.dock.apps.retain(|a| a.id != dock_app_id);
+        if self.dock.apps.len() != before {
+            self.flush_save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reorder_dock_app(&mut self, from: i32, to: i32) -> bool {
+        let len = self.dock.apps.len() as i32;
+        if from < 0 || from >= len || to < 0 || from == to {
+            return false;
+        }
+        let item = self.dock.apps.remove(from as usize);
+        let to = (to.min(len - 1)) as usize;
+        self.dock.apps.insert(to, item);
+        self.flush_save();
+        true
+    }
+
+    pub fn set_dock_position(&mut self, position: DockPosition) -> bool {
+        if self.dock.position == position && self.dock.enabled {
+            return false;
+        }
+        self.dock.position = position;
+        self.dock.enabled = true;
+        self.flush_save();
+        true
+    }
+
+    pub fn set_dock_enabled(&mut self, enabled: bool) -> bool {
+        if self.dock.enabled == enabled {
+            return false;
+        }
+        self.dock.enabled = enabled;
+        self.flush_save();
+        true
+    }
+
+    pub fn adjust_sysmon_refresh(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let new_val = (w.system_monitor_config.refresh_interval_secs + delta).clamp(1, 10);
+        if new_val == w.system_monitor_config.refresh_interval_secs {
+            return false;
+        }
+        w.system_monitor_config.refresh_interval_secs = new_val;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn cycle_music_session(&mut self, widget_id: &str, delta: i32) -> bool {
+        self.ensure_workspaces_initialized();
+        let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) else {
+            return false;
+        };
+        let cur = &w.music_config.selected_session_id;
+        let next = crate::music::cycle_media_session(cur, delta);
+        if next.is_empty() || next == *cur {
+            return false;
+        }
+        w.music_config.selected_session_id = next;
+        self.sync_fields_to_active_workspace();
+        save(self);
+        true
+    }
+
+
+
+    pub fn find_widget(&self, widget_id: &str) -> Option<&WidgetRecord> {
+        self.widgets.iter().find(|w| w.id == widget_id)
     }
 }
 
@@ -1868,6 +3622,9 @@ fn seed_initial() -> LauncherConfig {
             icon_file,
             full_bleed: c.full_bleed,
             group_id: None,
+            grid_col: -1,
+            grid_row: -1,
+            extra: std::collections::HashMap::new(),
         });
     }
 
@@ -1880,10 +3637,32 @@ fn seed_initial() -> LauncherConfig {
         order: Vec::new(),
         widgets: Vec::new(),
         grid_order: Vec::new(),
+        dock: DockConfig::default(),
+        notch: NotchConfig::default(),
+        settings: DesktopSettings::default(),
+        extra: std::collections::HashMap::new(),
         active_columns: 0,
         active_screen_w: 0,
     };
     cfg.ensure_consistency();
     save(&cfg);
     cfg
+}
+
+fn step_font_weight(current: i32, delta: i32) -> i32 {
+    let weights = [300, 400, 500, 600, 700, 800];
+    let idx = weights
+        .iter()
+        .position(|&w| w == current)
+        .unwrap_or_else(|| {
+            weights
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, w)| (*w - current).abs())
+                .map(|(i, _)| i)
+                .unwrap_or(3)
+        });
+    let step = if delta.abs() >= 50 { delta.signum() } else { delta };
+    let new_idx = (idx as i32 + step).clamp(0, (weights.len() - 1) as i32) as usize;
+    weights[new_idx]
 }

@@ -77,9 +77,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::apps::{
-    ComGuard, IconData, display_name, extract_icon, extract_icon_from_path, is_noise,
-    pick_application_file, resolve_executable_display_name, resolve_installed_display_name,
-    resolve_packaged_display_name, resolve_shortcut, resolve_shortcut_display_name,
+    ComGuard, IconData, display_name, extract_icon, extract_icon_sized, extract_icon_from_path,
+    extract_icon_from_path_sized, is_noise, pick_application_file, resolve_executable_display_name,
+    resolve_installed_display_name, resolve_packaged_display_name, resolve_shortcut,
+    resolve_shortcut_display_name,
 };
 use crate::config::AppRecord;
 use crate::log;
@@ -127,6 +128,14 @@ fn discovery_cache() -> &'static Mutex<HashMap<String, DiscoveredApp>> {
     DISCOVERY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Frees all cached discovery entries when the Add Application dialog is closed.
+pub fn clear_discovery_cache() {
+    if let Ok(mut cache) = discovery_cache().lock() {
+        cache.clear();
+        cache.shrink_to_fit();
+    }
+}
+
 /// Returns the `%LOCALAPPDATA%\GridLauncher\Installed Applications` directory.
 #[allow(dead_code)]
 pub fn installed_applications_shell_dir() -> Option<PathBuf> {
@@ -138,13 +147,13 @@ pub fn installed_applications_shell_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Starts a non-blocking background discovery warm-up that caches application metadata
-/// and icons in memory so opening the Add Application dialog is instantaneous.
+/// Starts a non-blocking background discovery warm-up if explicitly requested.
+/// To preserve low idle memory consumption (~20-40 MB RAM), full discovery is deferred
+/// to when the Add Application dialog is actually opened.
+#[allow(dead_code)]
 pub fn start_background_discovery_warmup() {
-    std::thread::spawn(|| {
-        let cancel = Arc::new(AtomicBool::new(false));
-        discover_applications_progressive(cancel, |_app| {});
-    });
+    // Discovery runs on-demand with progressive streaming when the dialog is opened,
+    // avoiding mass startup memory consumption and duplicate background jobs.
 }
 
 /// Canonicalizes a filesystem path string for deduplication without hitting the filesystem with `\\?\`.
@@ -356,9 +365,9 @@ fn get_or_extract_icon_for_path(
             }
         }
     }
-    let res = extract_icon_from_path(primary_path).or_else(|e| {
+    let res = extract_icon_from_path_sized(primary_path, 24).or_else(|e| {
         if let Some(fb) = fallback_path {
-            extract_icon_from_path(fb)
+            extract_icon_from_path_sized(fb, 24)
         } else {
             Err(e)
         }
@@ -552,7 +561,7 @@ pub fn discover_applications_progressive(
                         {
                             (cached.icon, cached.full_bleed)
                         } else {
-                            match extract_icon(&item) {
+                            match extract_icon_sized(&item, 24) {
                                 Ok((ic, fb)) => (Some(Arc::new(ic)), fb),
                                 Err(_) => continue,
                             }
@@ -867,7 +876,7 @@ pub fn discovered_app_to_record(
     let app_id = format!("app-{h:012x}");
     let icon_name = crate::cache::icon_file_name(&app_id);
 
-    let (icon_data, full_bleed) = if let Some(ref ic) = app.icon {
+    let (icon_data, full_bleed) = if let Some(ref ic) = app.icon.as_ref().filter(|ic| ic.width >= 128) {
         (
             IconData {
                 width: ic.width,
@@ -880,7 +889,7 @@ pub fn discovered_app_to_record(
         .lock()
         .ok()
         .and_then(|c| c.get(&app.identity_key).cloned())
-        .and_then(|c| c.icon.map(|ic| (ic, c.full_bleed)))
+        .and_then(|c| c.icon.filter(|ic| ic.width >= 128).map(|ic| (ic, c.full_bleed)))
     {
         (
             IconData {
@@ -937,6 +946,9 @@ pub fn discovered_app_to_record(
         icon_file: Some(icon_name),
         full_bleed,
         group_id,
+        grid_col: -1,
+        grid_row: -1,
+        extra: std::collections::HashMap::new(),
     })
 }
 
@@ -2159,7 +2171,7 @@ unsafe extern "system" fn picker_wnd_proc(
                     if !batch.is_empty() {
                         let hwnd_lv = GetDlgItem(Some(hwnd), IDC_APP_LISTVIEW).ok();
                         let q = state.filter_query.trim().to_lowercase();
-                        for app in batch {
+                        for mut app in batch {
                             let mut img_idx = -1;
                             if let Some(ref ic) = app.icon {
                                 if let Some(hicon) = icon_data_to_hicon_20(ic) {
@@ -2167,6 +2179,9 @@ unsafe extern "system" fn picker_wnd_proc(
                                     let _ = DestroyIcon(hicon);
                                 }
                             }
+                            // Release the temporary thumbnail buffer immediately.
+                            // The ImageList retains the 20x20 icon for display, and adding an app extracts the full 192px icon on-demand.
+                            app.icon = None;
                             let entry_idx = state.all_entries.len();
                             let entry = PickerEntry {
                                 app,
@@ -2315,6 +2330,7 @@ unsafe extern "system" fn picker_wnd_proc(
                         let _ = DeleteObject(HGDIOBJ(state.font_bold.0));
                     }
                 }
+                clear_discovery_cache();
                 let _ = CloseHandle;
                 PostQuitMessage(0);
                 return LRESULT(0);

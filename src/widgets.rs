@@ -10,7 +10,7 @@
 //! - Cached and downsampled image decoding so full-resolution images are never reloaded repeatedly.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,85 @@ pub const GRID_SIDE_MARGIN: i32 = 96;
 pub const GRID_TOP_MARGIN: i32 = 80;
 pub const GRID_BOTTOM_MARGIN: i32 = 80;
 pub const DEFAULT_GRID_COLUMNS: i32 = 6;
+
+static ACTIVE_ICON_SIZE: AtomicI32 = AtomicI32::new(GRID_ICON_SIZE);
+static ACTIVE_CELL_WIDTH: AtomicI32 = AtomicI32::new(GRID_CELL_WIDTH);
+static ACTIVE_CELL_HEIGHT: AtomicI32 = AtomicI32::new(GRID_CELL_HEIGHT);
+static ACTIVE_H_GAP: AtomicI32 = AtomicI32::new(GRID_H_GAP);
+static ACTIVE_V_GAP: AtomicI32 = AtomicI32::new(GRID_V_GAP);
+static ACTIVE_CUSTOM_COLUMNS: AtomicI32 = AtomicI32::new(0);
+
+pub fn set_active_grid_metrics(icon_size: i32, h_gap: i32, v_gap: i32, custom_columns: i32) {
+    set_active_grid_metrics_for_screen(icon_size, h_gap, v_gap, custom_columns, 0);
+}
+
+pub fn set_active_grid_metrics_for_screen(
+    icon_size: i32,
+    h_gap: i32,
+    v_gap: i32,
+    custom_columns: i32,
+    screen_w: i32,
+) {
+    let mut icon = icon_size.clamp(56, 128);
+    let mut cell_w = (icon + 40).max(92);
+    let mut cell_h = icon + 34;
+    let mut hg = h_gap.clamp(16, 96);
+    let vg = v_gap.clamp(16, 80);
+    let custom_cols = if custom_columns <= 0 { 0 } else { custom_columns.clamp(3, 12) };
+
+    // When a custom column count (e.g. 9, 10, 12 columns) is selected, auto-fit horizontal
+    // gap and cell width if needed so the entire grid fits inside the screen width cleanly.
+    if custom_cols > 0 && screen_w >= 800 {
+        let avail_w = (screen_w - 48).max(600);
+        let needed_w = custom_cols * cell_w + (custom_cols - 1) * hg;
+        if needed_w > avail_w {
+            let max_gap = ((avail_w - custom_cols * cell_w) / (custom_cols - 1).max(1)).max(12);
+            hg = hg.min(max_gap);
+            let needed_w2 = custom_cols * cell_w + (custom_cols - 1) * hg;
+            if needed_w2 > avail_w {
+                cell_w = ((avail_w - (custom_cols - 1) * hg) / custom_cols).max(68);
+                icon = (cell_w - 32).clamp(44, icon);
+                cell_h = icon + 34;
+            }
+        }
+    }
+
+    ACTIVE_ICON_SIZE.store(icon, Ordering::Relaxed);
+    ACTIVE_CELL_WIDTH.store(cell_w, Ordering::Relaxed);
+    ACTIVE_CELL_HEIGHT.store(cell_h, Ordering::Relaxed);
+    ACTIVE_H_GAP.store(hg, Ordering::Relaxed);
+    ACTIVE_V_GAP.store(vg, Ordering::Relaxed);
+    ACTIVE_CUSTOM_COLUMNS.store(custom_cols, Ordering::Relaxed);
+}
+
+pub fn active_icon_size() -> i32 {
+    ACTIVE_ICON_SIZE.load(Ordering::Relaxed)
+}
+
+pub fn active_cell_width() -> i32 {
+    ACTIVE_CELL_WIDTH.load(Ordering::Relaxed)
+}
+
+pub fn active_cell_height() -> i32 {
+    ACTIVE_CELL_HEIGHT.load(Ordering::Relaxed)
+}
+
+pub fn active_h_gap() -> i32 {
+    ACTIVE_H_GAP.load(Ordering::Relaxed)
+}
+
+pub fn active_v_gap() -> i32 {
+    ACTIVE_V_GAP.load(Ordering::Relaxed)
+}
+
+pub fn clamp_columns(columns: i32) -> i32 {
+    let custom = ACTIVE_CUSTOM_COLUMNS.load(Ordering::Relaxed);
+    if custom > 0 {
+        columns.clamp(3, 12)
+    } else {
+        columns.clamp(4, 8)
+    }
+}
 
 static WIDGET_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -87,6 +166,11 @@ pub enum WidgetType {
     StickyNotes,
     Clock,
     TodoList,
+    Music,
+    SystemMonitor,
+    AiAgentMonitor,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Default for WidgetType {
@@ -102,6 +186,10 @@ impl WidgetType {
             Self::StickyNotes => "sticky_notes",
             Self::Clock => "clock",
             Self::TodoList => "todo_list",
+            Self::Music => "music",
+            Self::SystemMonitor => "system_monitor",
+            Self::AiAgentMonitor => "ai_monitor",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -111,6 +199,9 @@ impl WidgetType {
             "sticky_notes" | "stickynotes" | "notes" => Some(Self::StickyNotes),
             "clock" | "clock_date" => Some(Self::Clock),
             "todo_list" | "todolist" | "todo" => Some(Self::TodoList),
+            "music" | "music_controller" | "media" => Some(Self::Music),
+            "system_monitor" | "sysmon" | "system" => Some(Self::SystemMonitor),
+            "ai_monitor" | "ai_agent_monitor" | "aimonitor" | "ai" => Some(Self::AiAgentMonitor),
             _ => None,
         }
     }
@@ -212,6 +303,60 @@ pub const WIDGET_REGISTRY: &[WidgetCatalogEntry] = &[
         max_width: 668,
         max_height: 608,
     },
+    WidgetCatalogEntry {
+        widget_type: WidgetType::Music,
+        type_id: "music",
+        display_name: "Music Controller",
+        description: "Control currently playing media from browsers, Spotify, and Windows media apps.",
+        default_col_span: 2,
+        default_row_span: 2,
+        min_col_span: 2,
+        min_row_span: 1,
+        max_col_span: 4,
+        max_row_span: 3,
+        default_width: 308,
+        default_height: 284,
+        min_width: 308,
+        min_height: 122,
+        max_width: 668,
+        max_height: 446,
+    },
+    WidgetCatalogEntry {
+        widget_type: WidgetType::SystemMonitor,
+        type_id: "system_monitor",
+        display_name: "System Monitor",
+        description: "Real-time overview of CPU, RAM, and GPU resource utilization.",
+        default_col_span: 2,
+        default_row_span: 2,
+        min_col_span: 2,
+        min_row_span: 1,
+        max_col_span: 4,
+        max_row_span: 3,
+        default_width: 308,
+        default_height: 284,
+        min_width: 308,
+        min_height: 122,
+        max_width: 668,
+        max_height: 446,
+    },
+    WidgetCatalogEntry {
+        widget_type: WidgetType::AiAgentMonitor,
+        type_id: "ai_monitor",
+        display_name: "AI Monitor",
+        description: "Live monitoring of active AI coding agents (Claude Code, Codex, Gemini, Aider) with attention alerts.",
+        default_col_span: 2,
+        default_row_span: 2,
+        min_col_span: 2,
+        min_row_span: 1,
+        max_col_span: 4,
+        max_row_span: 4,
+        default_width: 308,
+        default_height: 284,
+        min_width: 308,
+        min_height: 122,
+        max_width: 668,
+        max_height: 608,
+    },
 ];
 
 pub fn registry_entry(widget_type: WidgetType) -> &'static WidgetCatalogEntry {
@@ -237,6 +382,48 @@ pub struct ImageWidgetConfig {
     pub slideshow_enabled: bool,
     #[serde(default = "default_slideshow_interval")]
     pub slideshow_interval_secs: u32,
+    /// Per-image pan / zoom for "cover" mode, keyed by image path.
+    #[serde(default)]
+    pub cover_transforms: std::collections::HashMap<String, CoverTransform>,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// User framing of an image in "cover" mode.
+/// `zoom` >= 1 scales beyond the cover fit; `offset_x` / `offset_y` in [-1, 1]
+/// pick which part of the overflow is visible (-1 = left/top edge, 0 = centered,
+/// 1 = right/bottom edge).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct CoverTransform {
+    #[serde(default = "default_cover_zoom")]
+    pub zoom: f32,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default)]
+    pub offset_y: f32,
+}
+
+pub const MAX_COVER_ZOOM: f32 = 4.0;
+
+fn default_cover_zoom() -> f32 {
+    1.0
+}
+
+impl Default for CoverTransform {
+    fn default() -> Self {
+        Self { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 }
+    }
+}
+
+impl CoverTransform {
+    pub fn normalized(self) -> Self {
+        let fix = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Self {
+            zoom: fix(self.zoom, 1.0, MAX_COVER_ZOOM, 1.0),
+            offset_x: fix(self.offset_x, -1.0, 1.0, 0.0),
+            offset_y: fix(self.offset_y, -1.0, 1.0, 0.0),
+        }
+    }
 }
 
 fn default_image_display_mode() -> String {
@@ -255,6 +442,8 @@ impl Default for ImageWidgetConfig {
             display_mode: default_image_display_mode(),
             slideshow_enabled: false,
             slideshow_interval_secs: default_slideshow_interval(),
+            cover_transforms: std::collections::HashMap::new(),
+            extra: std::collections::HashMap::new(),
         }
     }
 }
@@ -262,6 +451,11 @@ impl Default for ImageWidgetConfig {
 impl ImageWidgetConfig {
     pub fn normalize(&mut self) {
         self.images.retain(|p| !p.trim().is_empty());
+        let images = &self.images;
+        self.cover_transforms.retain(|k, _| images.iter().any(|p| p == k));
+        for t in self.cover_transforms.values_mut() {
+            *t = t.normalized();
+        }
         if self.images.is_empty() {
             self.active_index = 0;
         } else if self.active_index >= self.images.len() {
@@ -279,6 +473,14 @@ impl ImageWidgetConfig {
     pub fn current_image_path(&self) -> Option<&str> {
         self.images.get(self.active_index).map(String::as_str)
     }
+
+    pub fn current_cover_transform(&self) -> CoverTransform {
+        self.current_image_path()
+            .and_then(|p| self.cover_transforms.get(p))
+            .copied()
+            .unwrap_or_default()
+            .normalized()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -287,6 +489,162 @@ pub struct StickyChecklistItem {
     pub text: String,
     #[serde(default)]
     pub checked: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TextSpan {
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StickyLineItem {
+    pub id: String,
+    #[serde(default = "default_line_type")]
+    pub line_type: String, // "paragraph", "heading", "bullet", "numbered", "checklist"
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub spans: Vec<TextSpan>,
+    #[serde(default)]
+    pub checked: bool,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+}
+
+fn default_line_type() -> String {
+    "paragraph".to_string()
+}
+
+impl Default for StickyLineItem {
+    fn default() -> Self {
+        Self {
+            id: generate_widget_entity_id("line", "Line 1"),
+            line_type: default_line_type(),
+            text: String::new(),
+            spans: Vec::new(),
+            checked: false,
+            bold: false,
+            italic: false,
+            underline: false,
+        }
+    }
+}
+
+impl StickyLineItem {
+    pub fn normalize(&mut self) {
+        if self.spans.is_empty() && !self.text.is_empty() {
+            self.spans.push(TextSpan {
+                text: self.text.clone(),
+                bold: self.bold,
+                italic: self.italic,
+                underline: self.underline,
+            });
+        } else if !self.spans.is_empty() {
+            self.text = self.spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("");
+            let non_empty: Vec<&TextSpan> = self.spans.iter().filter(|s| !s.text.is_empty()).collect();
+            if !non_empty.is_empty() {
+                self.bold = non_empty.iter().all(|s| s.bold);
+                self.italic = non_empty.iter().all(|s| s.italic);
+                self.underline = non_empty.iter().all(|s| s.underline);
+            }
+        }
+    }
+
+    /// Applies inline formatting (bold, italic, underline) strictly to the byte range [sel_min..sel_max].
+    pub fn apply_inline_format_to_range(&mut self, format: &str, sel_min: usize, sel_max: usize) {
+        self.normalize();
+        if self.text.is_empty() {
+            return;
+        }
+        let sel_min = sel_min.min(self.text.len());
+        let sel_max = sel_max.min(self.text.len());
+        if sel_min >= sel_max {
+            return;
+        }
+
+        struct CharDesc {
+            ch: char,
+            bold: bool,
+            italic: bool,
+            underline: bool,
+        }
+
+        let mut chars: Vec<CharDesc> = Vec::with_capacity(self.text.len());
+        for s in &self.spans {
+            for ch in s.text.chars() {
+                chars.push(CharDesc {
+                    ch,
+                    bold: s.bold,
+                    italic: s.italic,
+                    underline: s.underline,
+                });
+            }
+        }
+
+        let mut char_sel_start = 0;
+        let mut char_sel_end = 0;
+        let mut cur_byte = 0;
+
+        for (c_idx, c) in chars.iter().enumerate() {
+            if cur_byte < sel_min {
+                char_sel_start = c_idx + 1;
+            }
+            cur_byte += c.ch.len_utf8();
+            if cur_byte <= sel_max {
+                char_sel_end = c_idx + 1;
+            }
+        }
+
+        if char_sel_start >= char_sel_end {
+            return;
+        }
+
+        let all_active = match format {
+            "bold" => chars[char_sel_start..char_sel_end].iter().all(|c| c.bold),
+            "italic" => chars[char_sel_start..char_sel_end].iter().all(|c| c.italic),
+            "underline" => chars[char_sel_start..char_sel_end].iter().all(|c| c.underline),
+            _ => false,
+        };
+        let new_val = !all_active;
+
+        for c in &mut chars[char_sel_start..char_sel_end] {
+            match format {
+                "bold" => c.bold = new_val,
+                "italic" => c.italic = new_val,
+                "underline" => c.underline = new_val,
+                _ => {}
+            }
+        }
+
+        let mut new_spans: Vec<TextSpan> = Vec::new();
+        for c in chars {
+            if let Some(last) = new_spans.last_mut() {
+                if last.bold == c.bold && last.italic == c.italic && last.underline == c.underline {
+                    last.text.push(c.ch);
+                    continue;
+                }
+            }
+            new_spans.push(TextSpan {
+                text: c.ch.to_string(),
+                bold: c.bold,
+                italic: c.italic,
+                underline: c.underline,
+            });
+        }
+
+        self.spans = new_spans;
+        self.normalize();
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -302,6 +660,8 @@ pub struct StickyNoteItem {
     pub format_mode: String, // "text", "bullets", "checklist"
     #[serde(default)]
     pub checklist: Vec<StickyChecklistItem>,
+    #[serde(default)]
+    pub lines: Vec<StickyLineItem>,
 }
 
 fn default_note_color() -> String {
@@ -321,6 +681,7 @@ impl Default for StickyNoteItem {
             color: default_note_color(),
             format_mode: default_note_format_mode(),
             checklist: Vec::new(),
+            lines: vec![StickyLineItem::default()],
         }
     }
 }
@@ -331,6 +692,8 @@ pub struct StickyNotesWidgetConfig {
     pub notes: Vec<StickyNoteItem>,
     #[serde(default)]
     pub active_note_index: usize,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl Default for StickyNotesWidgetConfig {
@@ -338,6 +701,7 @@ impl Default for StickyNotesWidgetConfig {
         Self {
             notes: vec![StickyNoteItem::default()],
             active_note_index: 0,
+            extra: std::collections::HashMap::new(),
         }
     }
 }
@@ -362,10 +726,77 @@ impl StickyNotesWidgetConfig {
             if !["text", "bullets", "checklist"].contains(&note.format_mode.as_str()) {
                 note.format_mode = "text".to_string();
             }
+
+            // Sync lines from legacy checklist or content if lines is empty
+            if note.lines.is_empty() {
+                if !note.checklist.is_empty() {
+                    for chk in &note.checklist {
+                        let mut item = StickyLineItem {
+                            id: chk.id.clone(),
+                            line_type: "checklist".to_string(),
+                            text: chk.text.clone(),
+                            spans: Vec::new(),
+                            checked: chk.checked,
+                            bold: false,
+                            italic: false,
+                            underline: false,
+                        };
+                        item.normalize();
+                        note.lines.push(item);
+                    }
+                } else if !note.content.trim().is_empty() {
+                    for (l_idx, line) in note.content.lines().enumerate() {
+                        let trimmed = line.trim();
+                        let (l_type, l_text, chk, b, it, und) = parse_line_format(trimmed);
+                        let mut item = StickyLineItem {
+                            id: generate_widget_entity_id("line", &format!("{}_{}", note.id, l_idx)),
+                            line_type: l_type,
+                            text: l_text,
+                            spans: Vec::new(),
+                            checked: chk,
+                            bold: b,
+                            italic: it,
+                            underline: und,
+                        };
+                        item.normalize();
+                        note.lines.push(item);
+                    }
+                }
+            }
+            if note.lines.is_empty() {
+                note.lines.push(StickyLineItem::default());
+            }
+            for line in &mut note.lines {
+                line.normalize();
+            }
         }
         if self.active_note_index >= self.notes.len() {
             self.active_note_index = self.notes.len() - 1;
         }
+    }
+}
+
+pub fn parse_line_format(raw: &str) -> (String, String, bool, bool, bool, bool) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("[x] ") || trimmed.starts_with("[X] ") {
+        ("checklist".to_string(), trimmed[4..].to_string(), true, false, false, false)
+    } else if trimmed.starts_with("[ ] ") {
+        ("checklist".to_string(), trimmed[4..].to_string(), false, false, false, false)
+    } else if trimmed.starts_with("• ") {
+        ("bullet".to_string(), trimmed[3..].to_string(), false, false, false, false)
+    } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        ("bullet".to_string(), trimmed[2..].to_string(), false, false, false, false)
+    } else if trimmed.starts_with("# ") {
+        ("heading".to_string(), trimmed[2..].to_string(), false, true, false, false)
+    } else if trimmed.len() >= 3 && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) && trimmed.contains(". ") {
+        if let Some(pos) = trimmed.find(". ") {
+            if trimmed[..pos].chars().all(|c| c.is_ascii_digit()) {
+                return ("numbered".to_string(), trimmed[pos + 2..].to_string(), false, false, false, false);
+            }
+        }
+        ("paragraph".to_string(), trimmed.to_string(), false, false, false, false)
+    } else {
+        ("paragraph".to_string(), trimmed.to_string(), false, false, false, false)
     }
 }
 
@@ -379,6 +810,30 @@ pub struct ClockWidgetConfig {
     pub show_weekday: bool,
     #[serde(default = "default_date_format")]
     pub date_format: String, // "long", "short", "iso"
+    #[serde(default)]
+    pub transparent_bg: bool, // true = transparent, false = solid (legacy)
+    #[serde(default = "default_clock_bg_mode")]
+    pub bg_mode: String, // "solid", "transparent"
+    #[serde(default = "default_clock_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_clock_alignment")]
+    pub alignment: String, // "left", "center", "right"
+    #[serde(default = "default_clock_size")]
+    pub clock_size: i32,
+    #[serde(default = "default_clock_weight")]
+    pub clock_weight: i32,
+    #[serde(default = "default_date_size")]
+    pub date_size: i32,
+    #[serde(default = "default_date_weight")]
+    pub date_weight: i32,
+    #[serde(default = "default_weekday_size")]
+    pub weekday_size: i32,
+    #[serde(default = "default_weekday_weight")]
+    pub weekday_weight: i32,
+    #[serde(default = "default_clock_line_height")]
+    pub line_height: i32,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -389,6 +844,46 @@ fn default_date_format() -> String {
     "long".to_string()
 }
 
+fn default_clock_bg_mode() -> String {
+    "solid".to_string()
+}
+
+fn default_clock_font_family() -> String {
+    "Segoe UI".to_string()
+}
+
+fn default_clock_alignment() -> String {
+    "center".to_string()
+}
+
+fn default_clock_size() -> i32 {
+    42
+}
+
+fn default_clock_weight() -> i32 {
+    700
+}
+
+fn default_date_size() -> i32 {
+    13
+}
+
+fn default_date_weight() -> i32 {
+    500
+}
+
+fn default_weekday_size() -> i32 {
+    12
+}
+
+fn default_weekday_weight() -> i32 {
+    600
+}
+
+fn default_clock_line_height() -> i32 {
+    4
+}
+
 impl Default for ClockWidgetConfig {
     fn default() -> Self {
         Self {
@@ -396,6 +891,18 @@ impl Default for ClockWidgetConfig {
             show_seconds: false,
             show_weekday: true,
             date_format: default_date_format(),
+            transparent_bg: false,
+            bg_mode: default_clock_bg_mode(),
+            font_family: default_clock_font_family(),
+            alignment: default_clock_alignment(),
+            clock_size: default_clock_size(),
+            clock_weight: default_clock_weight(),
+            date_size: default_date_size(),
+            date_weight: default_date_weight(),
+            weekday_size: default_weekday_size(),
+            weekday_weight: default_weekday_weight(),
+            line_height: default_clock_line_height(),
+            extra: std::collections::HashMap::new(),
         }
     }
 }
@@ -405,6 +912,26 @@ impl ClockWidgetConfig {
         if !["long", "short", "iso"].contains(&self.date_format.as_str()) {
             self.date_format = "long".to_string();
         }
+        if !["solid", "transparent"].contains(&self.bg_mode.as_str()) {
+            if self.transparent_bg {
+                self.bg_mode = "transparent".to_string();
+            } else {
+                self.bg_mode = "solid".to_string();
+            }
+        }
+        self.transparent_bg = self.bg_mode == "transparent";
+        self.font_family = crate::fonts::resolve_font_family(&self.font_family);
+
+        if !["left", "center", "right"].contains(&self.alignment.as_str()) {
+            self.alignment = "center".to_string();
+        }
+        self.clock_size = self.clock_size.clamp(18, 96);
+        self.clock_weight = if self.clock_weight == 0 { 700 } else { self.clock_weight.clamp(100, 900) };
+        self.date_size = self.date_size.clamp(9, 36);
+        self.date_weight = if self.date_weight == 0 { 500 } else { self.date_weight.clamp(100, 900) };
+        self.weekday_size = self.weekday_size.clamp(9, 32);
+        self.weekday_weight = if self.weekday_weight == 0 { 600 } else { self.weekday_weight.clamp(100, 900) };
+        self.line_height = self.line_height.clamp(0, 24);
     }
 }
 
@@ -434,6 +961,8 @@ pub struct TodoListWidgetConfig {
     pub tasks: Vec<TodoTaskItem>,
     #[serde(default = "default_true")]
     pub show_completed: bool,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl Default for TodoListWidgetConfig {
@@ -441,6 +970,7 @@ impl Default for TodoListWidgetConfig {
         Self {
             tasks: Vec::new(),
             show_completed: true,
+            extra: std::collections::HashMap::new(),
         }
     }
 }
@@ -458,12 +988,130 @@ impl TodoListWidgetConfig {
             t.order = idx as i32;
         }
     }
+
+    pub fn completed_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.completed).count()
+    }
+
+    pub fn incomplete_count(&self) -> usize {
+        self.tasks.iter().filter(|t| !t.completed).count()
+    }
+
+    pub fn progress_percent(&self) -> i32 {
+        if self.tasks.is_empty() {
+            0
+        } else {
+            ((self.completed_count() as f64 / self.tasks.len() as f64) * 100.0).round() as i32
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MusicWidgetConfig {
+    #[serde(default)]
+    pub selected_session_id: String,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl Default for MusicWidgetConfig {
+    fn default() -> Self {
+        Self {
+            selected_session_id: String::new(),
+            extra: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl MusicWidgetConfig {
+    pub fn normalize(&mut self) {}
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SystemMonitorWidgetConfig {
+    #[serde(default = "default_sysmon_refresh")]
+    pub refresh_interval_secs: i32,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+fn default_sysmon_refresh() -> i32 {
+    2
+}
+
+impl Default for SystemMonitorWidgetConfig {
+    fn default() -> Self {
+        Self {
+            refresh_interval_secs: default_sysmon_refresh(),
+            extra: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl SystemMonitorWidgetConfig {
+    pub fn normalize(&mut self) {
+        if self.refresh_interval_secs < 1 || self.refresh_interval_secs > 10 {
+            self.refresh_interval_secs = 2;
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AiMonitorWidgetConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_notifications: bool,
+    #[serde(default)]
+    pub show_settings: bool,
+    #[serde(default)]
+    pub selected_provider: String,
+    #[serde(default)]
+    pub disabled_providers: Vec<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl Default for AiMonitorWidgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_notifications: true,
+            show_settings: false,
+            selected_provider: "claude_code".to_string(),
+            disabled_providers: Vec::new(),
+            extra: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl AiMonitorWidgetConfig {
+    pub fn normalize(&mut self) {
+        if self.selected_provider.trim().is_empty() {
+            self.selected_provider = "claude_code".to_string();
+        }
+    }
+
+    pub fn is_provider_enabled(&self, provider_id: &str) -> bool {
+        !self.disabled_providers.iter().any(|p| p.eq_ignore_ascii_case(provider_id))
+    }
+
+    pub fn toggle_provider(&mut self, provider_id: &str) -> bool {
+        let pid = provider_id.to_ascii_lowercase();
+        if let Some(pos) = self.disabled_providers.iter().position(|p| p.to_ascii_lowercase() == pid) {
+            self.disabled_providers.remove(pos);
+        } else {
+            self.disabled_providers.push(pid);
+        }
+        true
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WidgetRecord {
     pub id: String,
     pub widget_type: WidgetType,
+    #[serde(default)]
     pub workspace_id: String,
     #[serde(default)]
     pub grid_col: i32,
@@ -491,6 +1139,14 @@ pub struct WidgetRecord {
     pub clock_config: ClockWidgetConfig,
     #[serde(default)]
     pub todo_config: TodoListWidgetConfig,
+    #[serde(default)]
+    pub music_config: MusicWidgetConfig,
+    #[serde(default)]
+    pub system_monitor_config: SystemMonitorWidgetConfig,
+    #[serde(default)]
+    pub ai_monitor_config: AiMonitorWidgetConfig,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl WidgetRecord {
@@ -527,6 +1183,10 @@ impl WidgetRecord {
             sticky_config: StickyNotesWidgetConfig::default(),
             clock_config: ClockWidgetConfig::default(),
             todo_config: TodoListWidgetConfig::default(),
+            music_config: MusicWidgetConfig::default(),
+            system_monitor_config: SystemMonitorWidgetConfig::default(),
+            ai_monitor_config: AiMonitorWidgetConfig::default(),
+            extra: std::collections::HashMap::new(),
         };
         record.normalize_for_grid(columns, screen_w);
         record
@@ -552,7 +1212,7 @@ impl WidgetRecord {
     }
 
     pub fn normalize_for_grid(&mut self, columns: i32, screen_w: i32) {
-        let cols = columns.clamp(4, 8);
+        let cols = clamp_columns(columns);
         let entry = registry_entry(self.widget_type);
 
         // Backward-compatible migration: if loaded from a config without col_span/row_span,
@@ -594,6 +1254,9 @@ impl WidgetRecord {
         self.sticky_config.normalize();
         self.clock_config.normalize();
         self.todo_config.normalize();
+        self.music_config.normalize();
+        self.system_monitor_config.normalize();
+        self.ai_monitor_config.normalize();
     }
 }
 
@@ -602,22 +1265,34 @@ impl WidgetRecord {
 // ---------------------------------------------------------------------------
 
 pub fn compute_grid_columns(screen_w: i32) -> i32 {
-    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP; // 180
-    let raw = (screen_w.max(800) - 2 * GRID_SIDE_MARGIN + GRID_H_GAP) / pitch_x;
+    let custom = ACTIVE_CUSTOM_COLUMNS.load(Ordering::Relaxed);
+    if custom > 0 {
+        return custom.clamp(3, 12);
+    }
+    let cell_w = active_cell_width();
+    let h_gap = active_h_gap();
+    let pitch_x = (cell_w + h_gap).max(1);
+    let raw = (screen_w.max(800) - 2 * GRID_SIDE_MARGIN + h_gap) / pitch_x;
     raw.clamp(4, 8)
 }
 
 pub fn compute_grid_left(screen_w: i32, columns: i32) -> i32 {
-    let cols = columns.clamp(4, 8);
-    let grid_width = cols * GRID_CELL_WIDTH + (cols - 1) * GRID_H_GAP;
+    let cols = clamp_columns(columns);
+    let cell_w = active_cell_width();
+    let h_gap = active_h_gap();
+    let grid_width = cols * cell_w + (cols - 1) * h_gap;
     ((screen_w.max(grid_width) - grid_width) / 2).max(0)
 }
 
 pub fn grid_span_to_pixel_size(col_span: i32, row_span: i32) -> (i32, i32) {
     let cs = col_span.max(1);
     let rs = row_span.max(1);
-    let w = cs * GRID_CELL_WIDTH + (cs - 1) * GRID_H_GAP;
-    let h = rs * GRID_CELL_HEIGHT + (rs - 1) * GRID_V_GAP;
+    let cell_w = active_cell_width();
+    let cell_h = active_cell_height();
+    let h_gap = active_h_gap();
+    let v_gap = active_v_gap();
+    let w = cs * cell_w + (cs - 1) * h_gap;
+    let h = rs * cell_h + (rs - 1) * v_gap;
     (w, h)
 }
 
@@ -629,10 +1304,10 @@ pub fn grid_cell_to_pixel_rect(
     screen_w: i32,
     columns: i32,
 ) -> (i32, i32, i32, i32) {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let grid_left = compute_grid_left(screen_w, cols);
-    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
-    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+    let pitch_x = active_cell_width() + active_h_gap();
+    let pitch_y = active_cell_height() + active_v_gap();
     let x = grid_left + col.max(0) * pitch_x;
     let y = GRID_TOP_MARGIN + row.max(0) * pitch_y;
     let (w, h) = grid_span_to_pixel_size(col_span, row_span);
@@ -640,10 +1315,10 @@ pub fn grid_cell_to_pixel_rect(
 }
 
 pub fn pixel_pos_to_grid_cell(x: i32, y: i32, screen_w: i32, columns: i32) -> (i32, i32) {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let grid_left = compute_grid_left(screen_w, cols);
-    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
-    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
+    let pitch_x = (active_cell_width() + active_h_gap()).max(1);
+    let pitch_y = (active_cell_height() + active_v_gap()).max(1);
     let raw_col = ((x - grid_left) as f64 / pitch_x as f64).round() as i32;
     let raw_row = ((y - GRID_TOP_MARGIN) as f64 / pitch_y as f64).round() as i32;
     (raw_col.clamp(0, cols - 1), raw_row.max(0))
@@ -656,8 +1331,14 @@ pub fn clamp_widget_span(
     columns: i32,
 ) -> (i32, i32) {
     let entry = registry_entry(widget_type);
-    let cols = columns.clamp(4, 8);
-    let max_cs = entry.max_col_span.min(cols).max(entry.min_col_span);
+    let cols = clamp_columns(columns);
+    let custom = ACTIVE_CUSTOM_COLUMNS.load(Ordering::Relaxed);
+    let max_cs = if custom > 0 {
+        entry.max_col_span.max(cols)
+    } else {
+        entry.max_col_span.min(cols)
+    }
+    .max(entry.min_col_span);
     let cs = col_span.clamp(entry.min_col_span, max_cs);
     let rs = row_span.clamp(entry.min_row_span, entry.max_row_span);
     (cs, rs)
@@ -669,10 +1350,12 @@ pub fn pixel_size_to_grid_span(
     height: i32,
     columns: i32,
 ) -> (i32, i32) {
-    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
-    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
-    let raw_cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64).round() as i32;
-    let raw_rs = ((height + GRID_V_GAP) as f64 / pitch_y as f64).round() as i32;
+    let h_gap = active_h_gap();
+    let v_gap = active_v_gap();
+    let pitch_x = (active_cell_width() + h_gap).max(1);
+    let pitch_y = (active_cell_height() + v_gap).max(1);
+    let raw_cs = ((width + h_gap) as f64 / pitch_x as f64).round() as i32;
+    let raw_rs = ((height + v_gap) as f64 / pitch_y as f64).round() as i32;
     clamp_widget_span(widget_type, raw_cs, raw_rs, columns)
 }
 
@@ -683,7 +1366,7 @@ pub fn is_valid_widget_grid_position(
     row_span: i32,
     columns: i32,
 ) -> bool {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     col >= 0 && row >= 0 && col_span >= 1 && row_span >= 1 && col + col_span <= cols
 }
 
@@ -735,7 +1418,7 @@ pub fn resolve_widget_grid_placement(
     columns: i32,
     ignore_id: Option<&str>,
 ) -> (i32, i32) {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let cs = col_span.clamp(1, cols);
     let rs = row_span.max(1);
     let max_col = (cols - cs).max(0);
@@ -782,7 +1465,7 @@ pub fn compute_app_grid_positions(
     widgets: &[WidgetRecord],
     columns: i32,
 ) -> Vec<(i32, i32)> {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let mut positions = Vec::with_capacity(app_count);
     let mut row = 0i32;
     while positions.len() < app_count {
@@ -808,7 +1491,7 @@ pub fn find_initial_widget_grid_position(
     row_span: i32,
     columns: i32,
 ) -> (i32, i32) {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let cs = col_span.clamp(1, cols);
     let rs = row_span.max(1);
     let max_col = (cols - cs).max(0);
@@ -894,7 +1577,7 @@ pub fn find_first_free_rect(
     row_span: i32,
     columns: i32,
 ) -> (i32, i32) {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let cs = col_span.clamp(1, cols);
     let rs = row_span.max(1);
     let max_col = (cols - cs).max(0);
@@ -921,7 +1604,7 @@ pub fn detect_packed_widgets(
     widgets: &[WidgetRecord],
     columns: i32,
 ) -> std::collections::HashSet<String> {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let mut occupied = std::collections::HashSet::new();
     let mut min_reading_pos = (0i32, 0i32);
     let mut packed = std::collections::HashSet::new();
@@ -967,7 +1650,7 @@ pub fn solve_unified_grid_layout(
     screen_w: i32,
     reflow_widget_ids: Option<&std::collections::HashSet<String>>,
 ) -> UnifiedGridSolution {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let mut occupied = std::collections::HashSet::new();
     let mut min_reading_pos = (0i32, 0i32);
     let mut app_pos_map = std::collections::HashMap::with_capacity(order.len());
@@ -1046,7 +1729,7 @@ pub fn insert_widget_into_grid_order(
     w_rs: i32,
     columns: i32,
 ) {
-    let cols = columns.clamp(4, 8);
+    let cols = clamp_columns(columns);
     let w_tag = format!("widget:{widget_id}");
     grid_order.retain(|t| t != &w_tag);
 
@@ -1113,8 +1796,9 @@ pub fn clamp_widget_position(
 ) -> (i32, i32) {
     let cols = compute_grid_columns(screen_w);
     let (col, row) = pixel_pos_to_grid_cell(x, y, screen_w, cols);
-    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
-    let cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64).round() as i32;
+    let h_gap = active_h_gap();
+    let pitch_x = (active_cell_width() + h_gap).max(1);
+    let cs = ((width + h_gap) as f64 / pitch_x as f64).round() as i32;
     let clamped_col = col.clamp(0, (cols - cs.max(1)).max(0));
     let (px, py, _, _) = grid_cell_to_pixel_rect(clamped_col, row, cs.max(1), 1, screen_w, cols);
     (px, py)
@@ -1146,12 +1830,14 @@ pub fn resolve_widget_placement(
     ignore_id: Option<&str>,
 ) -> (i32, i32) {
     let cols = compute_grid_columns(screen_w);
-    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
-    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
-    let cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64)
+    let h_gap = active_h_gap();
+    let v_gap = active_v_gap();
+    let pitch_x = (active_cell_width() + h_gap).max(1);
+    let pitch_y = (active_cell_height() + v_gap).max(1);
+    let cs = ((width + h_gap) as f64 / pitch_x as f64)
         .round()
         .max(1.0) as i32;
-    let rs = ((height + GRID_V_GAP) as f64 / pitch_y as f64)
+    let rs = ((height + v_gap) as f64 / pitch_y as f64)
         .round()
         .max(1.0) as i32;
     let (desired_col, desired_row) = pixel_pos_to_grid_cell(desired_x, desired_y, screen_w, cols);
@@ -1176,12 +1862,14 @@ pub fn find_initial_widget_position(
     _screen_h: i32,
 ) -> (i32, i32) {
     let cols = compute_grid_columns(screen_w);
-    let pitch_x = GRID_CELL_WIDTH + GRID_H_GAP;
-    let pitch_y = GRID_CELL_HEIGHT + GRID_V_GAP;
-    let cs = ((width + GRID_H_GAP) as f64 / pitch_x as f64)
+    let h_gap = active_h_gap();
+    let v_gap = active_v_gap();
+    let pitch_x = (active_cell_width() + h_gap).max(1);
+    let pitch_y = (active_cell_height() + v_gap).max(1);
+    let cs = ((width + h_gap) as f64 / pitch_x as f64)
         .round()
         .max(1.0) as i32;
-    let rs = ((height + GRID_V_GAP) as f64 / pitch_y as f64)
+    let rs = ((height + v_gap) as f64 / pitch_y as f64)
         .round()
         .max(1.0) as i32;
     let (col, row) = find_initial_widget_grid_position(existing, 0, cs, rs, cols);
@@ -1585,7 +2273,11 @@ fn decode_bmp_file(path: &Path) -> Option<IconData> {
     })
 }
 
-fn decode_via_shell_image_factory(path: &Path) -> Option<IconData> {
+pub fn decode_via_shell_image_factory(path: &Path) -> Option<IconData> {
+    decode_via_shell_image_factory_sized(path, MAX_WIDGET_IMAGE_PX)
+}
+
+pub fn decode_via_shell_image_factory_sized(path: &Path, max_px: i32) -> Option<IconData> {
     let _com = ComGuard::init();
     unsafe {
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1600,8 +2292,8 @@ fn decode_via_shell_image_factory(path: &Path) -> Option<IconData> {
         let hbm = factory
             .GetImage(
                 SIZE {
-                    cx: MAX_WIDGET_IMAGE_PX,
-                    cy: MAX_WIDGET_IMAGE_PX,
+                    cx: max_px,
+                    cy: max_px,
                 },
                 SIIGBF_RESIZETOFIT,
             )
