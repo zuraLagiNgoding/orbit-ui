@@ -6,20 +6,30 @@
 //! - Native Win32 Audio Alert (`PlaySoundW`, non-overlapping, immediate stop)
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Media::Audio::{
     PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_LOOP, SND_NODEFAULT, SND_PURGE,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows::Win32::System::Time::{
+    DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation,
+    SystemTimeToTzSpecificLocalTimeEx,
+};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::config::{NotchAlarmRecord, NotchConfig, NotchTimerRecord};
 use crate::widgets::{ClockWidgetConfig, FormattedClock, format_clock_and_date};
 
 static SOUND_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TIMER_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum number of concurrent countdown timers.
+pub const MAX_TIMERS: usize = 8;
 
 /// Starts playing the notification/alarm sound without blocking the UI thread.
 /// Prevents overlapping duplicate playback.
@@ -76,6 +86,92 @@ pub fn now_epoch_ms() -> u64 {
 
 pub fn now_epoch_secs() -> u64 {
     now_epoch_ms() / 1000
+}
+
+fn next_timer_id() -> String {
+    let n = TIMER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("timer-{}-{n}", now_epoch_ms())
+}
+
+/// Migrates the legacy single `active_timer` slot into the `timers` list and
+/// assigns stable ids to any records missing one.
+fn ensure_timers_migrated(cfg: &mut NotchConfig) {
+    if let Some(mut legacy) = cfg.active_timer.take() {
+        if legacy.id.is_empty() {
+            legacy.id = next_timer_id();
+        }
+        cfg.timers.push(legacy);
+    }
+    for t in &mut cfg.timers {
+        if t.id.is_empty() {
+            t.id = next_timer_id();
+        }
+    }
+}
+
+/// Remaining seconds for one timer record.
+pub fn timer_remaining_secs(t: &NotchTimerRecord) -> u64 {
+    if t.finished {
+        return 0;
+    }
+    if t.running {
+        let target = t.target_epoch_ms.unwrap_or(0);
+        let rem_ms = target.saturating_sub(now_epoch_ms());
+        (rem_ms + 999) / 1000
+    } else {
+        let rem_ms = t.remaining_ms_when_paused.unwrap_or(t.total_secs * 1000);
+        (rem_ms + 999) / 1000
+    }
+}
+
+/// True when at least one countdown timer is actively running.
+pub fn any_timer_running(cfg: &NotchConfig) -> bool {
+    cfg.timers.iter().any(|t| t.running)
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Adds whole days to a local calendar date, returning `YYYY-MM-DD`.
+fn add_days_local_date(year: u16, month: u16, day: u16, days: u64) -> String {
+    let mut y = year as i32;
+    let mut m = (month as i32).clamp(1, 12);
+    let mut d = day as i32 + days as i32;
+    while d > days_in_month(y, m) {
+        d -= days_in_month(y, m);
+        m += 1;
+        if m > 12 {
+            m = 1;
+            y += 1;
+        }
+    }
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Formats an elapsed millisecond count as `MM:SS.cs` (or `H:MM:SS.cs`).
+pub fn format_stopwatch(elapsed_ms: u64) -> String {
+    let total_secs = elapsed_ms / 1000;
+    let centis = (elapsed_ms % 1000) / 10;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{centis:02}")
+    } else {
+        format!("{m:02}:{s:02}.{centis:02}")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,6 +273,90 @@ pub fn format_notch_clock(use_24h: bool, show_weekday: bool) -> FormattedClock {
     fmt
 }
 
+/// Curated world clock zones shown on the Home tab (Windows time zone ids).
+const WORLD_CLOCKS: [(&str, &str); 4] = [
+    ("London", "GMT Standard Time"),
+    ("New York", "Eastern Standard Time"),
+    ("Tokyo", "Tokyo Standard Time"),
+    ("Sydney", "AUS Eastern Standard Time"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldClockTime {
+    pub label: &'static str,
+    pub time_text: String,
+}
+
+/// Resolved Windows zone records, looked up once per process. Scanning the
+/// registry-backed zone list on every UI sync was a measurable stutter source.
+static WORLD_CLOCK_ZONES: OnceLock<Vec<Option<DYNAMIC_TIME_ZONE_INFORMATION>>> = OnceLock::new();
+
+fn world_clock_zone_infos() -> &'static [Option<DYNAMIC_TIME_ZONE_INFORMATION>] {
+    WORLD_CLOCK_ZONES.get_or_init(|| {
+        WORLD_CLOCKS
+            .iter()
+            .map(|(_, zone)| find_zone_info(zone))
+            .collect()
+    })
+}
+
+/// Returns the current local time for each curated world clock zone.
+/// DST-aware via `SystemTimeToTzSpecificLocalTimeEx`.
+pub fn world_clock_times(use_24h: bool) -> Vec<WorldClockTime> {
+    let utc = unsafe { GetSystemTime() };
+    let zones = world_clock_zone_infos();
+    WORLD_CLOCKS
+        .iter()
+        .zip(zones.iter())
+        .filter_map(|((label, _), info)| {
+            let info = info.as_ref()?;
+            let mut local = SYSTEMTIME::default();
+            unsafe {
+                SystemTimeToTzSpecificLocalTimeEx(Some(info as *const _), &utc, &mut local).ok()?;
+            }
+            Some(WorldClockTime {
+                label,
+                time_text: format_world_time(&local, use_24h),
+            })
+        })
+        .collect()
+}
+
+fn format_world_time(st: &SYSTEMTIME, use_24h: bool) -> String {
+    let hour = st.wHour;
+    let minute = st.wMinute;
+    if use_24h {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        let period = if hour < 12 { "AM" } else { "PM" };
+        let h12 = match hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{h12}:{minute:02} {period}")
+    }
+}
+
+fn find_zone_info(zone_name: &str) -> Option<DYNAMIC_TIME_ZONE_INFORMATION> {
+    unsafe {
+        for index in 0..512u32 {
+            let mut dtzi = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            if EnumDynamicTimeZoneInformation(index, &mut dtzi) != 0 {
+                break;
+            }
+            let mut len = 0usize;
+            while len < dtzi.TimeZoneKeyName.len() && dtzi.TimeZoneKeyName[len] != 0 {
+                len += 1;
+            }
+            let name = String::from_utf16_lossy(&dtzi.TimeZoneKeyName[..len]);
+            if name.eq_ignore_ascii_case(zone_name) {
+                return Some(dtzi);
+            }
+        }
+    }
+    None
+}
+
 /// Formats a duration in seconds into `MM:SS` or `H:MM:SS`.
 pub fn format_countdown(total_secs: u64) -> String {
     let h = total_secs / 3600;
@@ -242,6 +422,10 @@ pub struct RingingAlert {
 #[derive(Clone, Debug, Default)]
 pub struct QuickInfoEngine {
     pub ringing: Option<RingingAlert>,
+    /// Epoch ms when the stopwatch was last started (None while paused/stopped).
+    stopwatch_started_ms: Option<u64>,
+    /// Accumulated elapsed ms across previous stopwatch runs.
+    stopwatch_accum_ms: u64,
 }
 
 impl QuickInfoEngine {
@@ -253,35 +437,45 @@ impl QuickInfoEngine {
         let now_s = now_ms / 1000;
         const MISSED_GRACE_SECS: u64 = 300; // 5 minutes
 
-        // 1. Recover active timer
-        if let Some(ref mut t) = cfg.active_timer {
-            if t.running {
-                if let Some(target) = t.target_epoch_ms {
-                    if now_ms >= target {
-                        let overdue_secs = (now_ms - target) / 1000;
-                        t.running = false;
-                        t.target_epoch_ms = None;
-                        if overdue_secs <= MISSED_GRACE_SECS {
-                            t.finished = true;
-                            self.ringing = Some(RingingAlert {
-                                is_timer: true,
-                                id: "timer".to_string(),
-                                label: if t.label.is_empty() {
-                                    "Timer Finished".to_string()
-                                } else {
-                                    t.label.clone()
-                                },
-                                subtitle: format_countdown(t.total_secs),
-                            });
-                            start_alert_sound(&cfg.sound_path, true);
-                        } else {
-                            // Stale timer from a much earlier session — clear cleanly
-                            cfg.active_timer = None;
-                        }
-                        changed = true;
-                    }
-                }
+        // 1. Recover active timers (legacy single slot is migrated first)
+        ensure_timers_migrated(cfg);
+        let mut stale_ids: Vec<String> = Vec::new();
+        for t in &mut cfg.timers {
+            if !t.running {
+                continue;
             }
+            let Some(target) = t.target_epoch_ms else {
+                continue;
+            };
+            if now_ms < target {
+                continue;
+            }
+            let overdue_secs = (now_ms - target) / 1000;
+            t.running = false;
+            t.target_epoch_ms = None;
+            changed = true;
+            if overdue_secs <= MISSED_GRACE_SECS {
+                t.finished = true;
+                if self.ringing.is_none() {
+                    self.ringing = Some(RingingAlert {
+                        is_timer: true,
+                        id: t.id.clone(),
+                        label: if t.label.is_empty() {
+                            "Timer Finished".to_string()
+                        } else {
+                            t.label.clone()
+                        },
+                        subtitle: format_countdown(t.total_secs),
+                    });
+                    start_alert_sound(&cfg.sound_path, true);
+                }
+            } else {
+                // Stale timer from a much earlier session — drop cleanly
+                stale_ids.push(t.id.clone());
+            }
+        }
+        if !stale_ids.is_empty() {
+            cfg.timers.retain(|t| !stale_ids.contains(&t.id));
         }
 
         // 2. Recover snoozed alarms
@@ -324,30 +518,36 @@ impl QuickInfoEngine {
         let now_ms = now_epoch_ms();
         let now_s = now_ms / 1000;
 
-        // 1. Check deadline-based timer
-        if let Some(ref mut t) = cfg.active_timer {
-            if t.running {
-                if let Some(target) = t.target_epoch_ms {
-                    if now_ms >= target {
-                        t.running = false;
-                        t.finished = true;
-                        t.target_epoch_ms = None;
-                        t.remaining_ms_when_paused = Some(0);
-                        config_dirty = true;
+        // 1. Check deadline-based timers
+        ensure_timers_migrated(cfg);
+        for t in &mut cfg.timers {
+            if !t.running {
+                continue;
+            }
+            let Some(target) = t.target_epoch_ms else {
+                continue;
+            };
+            if now_ms < target {
+                continue;
+            }
+            t.running = false;
+            t.finished = true;
+            t.target_epoch_ms = None;
+            t.remaining_ms_when_paused = Some(0);
+            config_dirty = true;
 
-                        self.ringing = Some(RingingAlert {
-                            is_timer: true,
-                            id: "timer".to_string(),
-                            label: if t.label.is_empty() {
-                                "Timer Finished".to_string()
-                            } else {
-                                t.label.clone()
-                            },
-                            subtitle: format_countdown(t.total_secs),
-                        });
-                        start_alert_sound(&cfg.sound_path, true);
-                    }
-                }
+            if self.ringing.is_none() {
+                self.ringing = Some(RingingAlert {
+                    is_timer: true,
+                    id: t.id.clone(),
+                    label: if t.label.is_empty() {
+                        "Timer Finished".to_string()
+                    } else {
+                        t.label.clone()
+                    },
+                    subtitle: format_countdown(t.total_secs),
+                });
+                start_alert_sound(&cfg.sound_path, true);
             }
         }
 
@@ -435,29 +635,25 @@ impl QuickInfoEngine {
         config_dirty
     }
 
-    /// Computes remaining seconds for the active timer (if any).
-    pub fn timer_remaining_secs(cfg: &NotchConfig) -> Option<u64> {
-        let t = cfg.active_timer.as_ref()?;
-        if t.finished {
-            return Some(0);
-        }
-        if t.running {
-            let target = t.target_epoch_ms?;
-            let now = now_epoch_ms();
-            let rem_ms = target.saturating_sub(now);
-            Some((rem_ms + 999) / 1000)
-        } else {
-            let rem_ms = t.remaining_ms_when_paused.unwrap_or(t.total_secs * 1000);
-            Some((rem_ms + 999) / 1000)
-        }
-    }
-
-    pub fn start_timer(&mut self, cfg: &mut NotchConfig, total_secs: u64, label: String) {
+    /// Starts a new independent countdown timer and returns its id.
+    pub fn start_timer(&mut self, cfg: &mut NotchConfig, total_secs: u64, label: String) -> String {
+        ensure_timers_migrated(cfg);
+        let id = next_timer_id();
         if total_secs == 0 {
-            return;
+            return id;
+        }
+        if cfg.timers.len() >= MAX_TIMERS {
+            // Prefer evicting an already-finished timer, else the oldest one.
+            let pos = cfg
+                .timers
+                .iter()
+                .position(|t| t.finished)
+                .unwrap_or(0);
+            cfg.timers.remove(pos);
         }
         let now_ms = now_epoch_ms();
-        cfg.active_timer = Some(NotchTimerRecord {
+        cfg.timers.push(NotchTimerRecord {
+            id: id.clone(),
             label,
             total_secs,
             target_epoch_ms: Some(now_ms + total_secs * 1000),
@@ -466,27 +662,31 @@ impl QuickInfoEngine {
             finished: false,
             extra: Default::default(),
         });
+        id
     }
 
-    pub fn pause_timer(&mut self, cfg: &mut NotchConfig) {
-        if let Some(ref mut t) = cfg.active_timer {
-            if t.running {
-                let rem = t
-                    .target_epoch_ms
-                    .map(|target| target.saturating_sub(now_epoch_ms()))
-                    .unwrap_or(0);
+    /// Toggles a specific timer between running and paused.
+    pub fn toggle_timer(&mut self, cfg: &mut NotchConfig, id: &str) {
+        let Some(t) = cfg.timers.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if t.finished {
+            return;
+        }
+        if t.running {
+            let rem = t
+                .target_epoch_ms
+                .map(|target| target.saturating_sub(now_epoch_ms()))
+                .unwrap_or(0);
+            if let Some(t) = cfg.timers.iter_mut().find(|t| t.id == id) {
                 t.running = false;
                 t.target_epoch_ms = None;
                 t.remaining_ms_when_paused = Some(rem);
             }
-        }
-    }
-
-    pub fn resume_timer(&mut self, cfg: &mut NotchConfig) {
-        if let Some(ref mut t) = cfg.active_timer {
-            if !t.running && !t.finished {
-                let rem = t.remaining_ms_when_paused.unwrap_or(t.total_secs * 1000);
-                if rem > 0 {
+        } else {
+            let rem = t.remaining_ms_when_paused.unwrap_or(t.total_secs * 1000);
+            if rem > 0 {
+                if let Some(t) = cfg.timers.iter_mut().find(|t| t.id == id) {
                     t.target_epoch_ms = Some(now_epoch_ms() + rem);
                     t.remaining_ms_when_paused = None;
                     t.running = true;
@@ -495,26 +695,65 @@ impl QuickInfoEngine {
         }
     }
 
-    pub fn reset_timer(&mut self, cfg: &mut NotchConfig) {
-        if let Some(ref mut t) = cfg.active_timer {
+    /// Resets a specific timer back to its original duration (paused).
+    pub fn reset_timer(&mut self, cfg: &mut NotchConfig, id: &str) {
+        if let Some(t) = cfg.timers.iter_mut().find(|t| t.id == id) {
             let total = t.total_secs;
             t.running = false;
             t.finished = false;
             t.target_epoch_ms = None;
             t.remaining_ms_when_paused = Some(total * 1000);
         }
-        if self.ringing.as_ref().is_some_and(|r| r.is_timer) {
+        if self
+            .ringing
+            .as_ref()
+            .is_some_and(|r| r.is_timer && r.id == id)
+        {
             self.ringing = None;
             stop_alert_sound();
         }
     }
 
-    pub fn cancel_timer(&mut self, cfg: &mut NotchConfig) {
-        cfg.active_timer = None;
-        if self.ringing.as_ref().is_some_and(|r| r.is_timer) {
+    /// Removes a specific timer entirely.
+    pub fn cancel_timer(&mut self, cfg: &mut NotchConfig, id: &str) {
+        cfg.timers.retain(|t| t.id != id);
+        if self
+            .ringing
+            .as_ref()
+            .is_some_and(|r| r.is_timer && r.id == id)
+        {
             self.ringing = None;
             stop_alert_sound();
         }
+    }
+
+    /// True while the stopwatch is running.
+    pub fn stopwatch_running(&self) -> bool {
+        self.stopwatch_started_ms.is_some()
+    }
+
+    /// Total elapsed stopwatch milliseconds (including the current run).
+    pub fn stopwatch_elapsed_ms(&self) -> u64 {
+        self.stopwatch_accum_ms
+            + self
+                .stopwatch_started_ms
+                .map(|started| now_epoch_ms().saturating_sub(started))
+                .unwrap_or(0)
+    }
+
+    /// Starts or pauses the stopwatch.
+    pub fn toggle_stopwatch(&mut self) {
+        if let Some(started) = self.stopwatch_started_ms.take() {
+            self.stopwatch_accum_ms += now_epoch_ms().saturating_sub(started);
+        } else {
+            self.stopwatch_started_ms = Some(now_epoch_ms());
+        }
+    }
+
+    /// Stops the stopwatch and resets it to zero.
+    pub fn reset_stopwatch(&mut self) {
+        self.stopwatch_started_ms = None;
+        self.stopwatch_accum_ms = 0;
     }
 
     pub fn add_alarm(
@@ -534,6 +773,51 @@ impl QuickInfoEngine {
             minute: minute % 60,
             enabled: true,
             repeat_days,
+            target_date,
+            snooze_until_epoch: None,
+            last_fired_epoch: None,
+            sound_path: String::new(),
+            extra: Default::default(),
+        });
+        id
+    }
+
+    /// Creates a non-recurring reminder `minutes_from_now` in the future by
+    /// reusing the alarm engine (empty repeat days + explicit target date when
+    /// the reminder crosses midnight).
+    pub fn add_reminder(
+        &mut self,
+        cfg: &mut NotchConfig,
+        minutes_from_now: u64,
+        label: String,
+    ) -> String {
+        let st = unsafe { GetLocalTime() };
+        let total = st.wHour as u64 * 60 + st.wMinute as u64 + minutes_from_now.max(1);
+        let day_offset = total / (24 * 60);
+        let hour = ((total / 60) % 24) as u8;
+        let minute = (total % 60) as u8;
+        let target_date = if day_offset == 0 {
+            None
+        } else {
+            Some(add_days_local_date(
+                st.wYear,
+                st.wMonth,
+                st.wDay,
+                day_offset,
+            ))
+        };
+        let id = format!("reminder-{}", now_epoch_ms());
+        cfg.alarms.push(NotchAlarmRecord {
+            id: id.clone(),
+            label: if label.trim().is_empty() {
+                "Reminder".to_string()
+            } else {
+                label
+            },
+            hour,
+            minute,
+            enabled: true,
+            repeat_days: Vec::new(),
             target_date,
             snooze_until_epoch: None,
             last_fired_epoch: None,
@@ -569,7 +853,7 @@ impl QuickInfoEngine {
         if let Some(alert) = self.ringing.take() {
             stop_alert_sound();
             if alert.is_timer {
-                cfg.active_timer = None;
+                cfg.timers.retain(|t| t.id != alert.id);
             }
         } else {
             stop_alert_sound();
@@ -587,5 +871,120 @@ impl QuickInfoEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiple_timers_toggle_reset_and_cancel() {
+        let mut cfg = NotchConfig::default();
+        let mut engine = QuickInfoEngine::default();
+
+        let tea = engine.start_timer(&mut cfg, 60, "Tea".to_string());
+        let pasta = engine.start_timer(&mut cfg, 120, "Pasta".to_string());
+        assert_eq!(cfg.timers.len(), 2);
+        assert_ne!(tea, pasta);
+        assert!(any_timer_running(&cfg));
+        assert!(cfg.timers.iter().all(|t| timer_remaining_secs(t) > 0));
+
+        engine.toggle_timer(&mut cfg, &pasta);
+        let paused = cfg.timers.iter().find(|t| t.id == pasta).unwrap();
+        assert!(!paused.running);
+        assert!(paused.remaining_ms_when_paused.is_some());
+        // The other timer keeps running independently.
+        assert!(cfg.timers.iter().find(|t| t.id == tea).unwrap().running);
+        assert!(any_timer_running(&cfg));
+
+        engine.toggle_timer(&mut cfg, &pasta);
+        assert!(cfg.timers.iter().find(|t| t.id == pasta).unwrap().running);
+
+        engine.reset_timer(&mut cfg, &tea);
+        let reset = cfg.timers.iter().find(|t| t.id == tea).unwrap();
+        assert!(!reset.running);
+        assert!(!reset.finished);
+        assert_eq!(reset.remaining_ms_when_paused, Some(60_000));
+
+        engine.cancel_timer(&mut cfg, &tea);
+        assert_eq!(cfg.timers.len(), 1);
+        assert!(cfg.timers.iter().all(|t| t.id != tea));
+
+        // Cap: starting more than MAX_TIMERS evicts finished/oldest entries.
+        for i in 0..(MAX_TIMERS + 3) {
+            engine.start_timer(&mut cfg, 30 + i as u64, format!("t{i}"));
+        }
+        assert_eq!(cfg.timers.len(), MAX_TIMERS);
+    }
+
+    #[test]
+    fn legacy_single_timer_migrates_into_list() {
+        let mut cfg = NotchConfig::default();
+        cfg.active_timer = Some(NotchTimerRecord {
+            total_secs: 90,
+            remaining_ms_when_paused: Some(90_000),
+            ..Default::default()
+        });
+        let mut engine = QuickInfoEngine::default();
+        engine.recover_on_startup(&mut cfg);
+        assert!(cfg.active_timer.is_none());
+        assert_eq!(cfg.timers.len(), 1);
+        assert!(!cfg.timers[0].id.is_empty());
+        assert_eq!(cfg.timers[0].total_secs, 90);
+    }
+
+    #[test]
+    fn world_clock_formatting_and_lookup_is_safe() {
+        let mut st = SYSTEMTIME::default();
+        st.wHour = 9;
+        st.wMinute = 5;
+        assert_eq!(format_world_time(&st, true), "09:05");
+        assert_eq!(format_world_time(&st, false), "9:05 AM");
+
+        st.wHour = 0;
+        assert_eq!(format_world_time(&st, false), "12:05 AM");
+        st.wHour = 21;
+        assert_eq!(format_world_time(&st, false), "9:05 PM");
+
+        // Live lookup must never panic; zones are discovered from Windows.
+        let times = world_clock_times(true);
+        assert!(times.len() <= WORLD_CLOCKS.len());
+    }
+
+    #[test]
+    fn reminder_reuses_alarm_engine() {
+        let mut cfg = NotchConfig::default();
+        let mut engine = QuickInfoEngine::default();
+        let id = engine.add_reminder(&mut cfg, 45, "Stretch".to_string());
+        assert_eq!(cfg.alarms.len(), 1);
+        let alarm = &cfg.alarms[0];
+        assert_eq!(alarm.id, id);
+        assert!(alarm.enabled);
+        assert!(alarm.repeat_days.is_empty());
+        assert_eq!(alarm.label, "Stretch");
+
+        assert_eq!(add_days_local_date(2024, 2, 28, 1), "2024-02-29");
+        assert_eq!(add_days_local_date(2023, 12, 31, 1), "2024-01-01");
+        assert_eq!(add_days_local_date(2024, 12, 31, 2), "2025-01-02");
+    }
+
+    #[test]
+    fn stopwatch_toggles_and_formats() {
+        let mut engine = QuickInfoEngine::default();
+        assert_eq!(engine.stopwatch_elapsed_ms(), 0);
+        assert!(!engine.stopwatch_running());
+
+        engine.toggle_stopwatch();
+        assert!(engine.stopwatch_running());
+        engine.toggle_stopwatch();
+        assert!(!engine.stopwatch_running());
+
+        engine.reset_stopwatch();
+        assert_eq!(engine.stopwatch_elapsed_ms(), 0);
+
+        assert_eq!(format_stopwatch(0), "00:00.00");
+        assert_eq!(format_stopwatch(61_230), "01:01.23");
+        assert_eq!(format_stopwatch(3_723_456), "1:02:03.45");
     }
 }

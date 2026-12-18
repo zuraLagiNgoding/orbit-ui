@@ -14,9 +14,14 @@ mod log;
 mod music;
 mod notch;
 mod notch_dnd;
+mod notch_hud;
 mod notch_lyrics;
 mod notch_quick;
+mod notch_clipboard;
+mod notch_ocr;
 mod notch_screenshot;
+mod notch_weather;
+mod notch_shelf;
 mod notch_system;
 mod notch_window;
 mod sysmon;
@@ -41,11 +46,10 @@ use windows::core::w;
 use config::{AppRecord, DockPosition, LauncherConfig, WorkspaceRecord};
 use context_menu::MenuEntry;
 use widgets::{
-    GRID_CELL_HEIGHT, GRID_CELL_WIDTH, GRID_H_GAP, GRID_ICON_SIZE, GRID_TOP_MARGIN, GRID_V_GAP,
-    WidgetRecord, WidgetType, compute_grid_columns, compute_grid_left, format_clock_and_date,
-    grid_cell_to_pixel_rect, load_widget_image_data, pick_image_files, pixel_pos_to_grid_cell,
-    pixel_size_to_grid_span, registry_entry, resolve_widget_grid_placement, widget_cells_overlap_any,
-    widget_image_cache_key,
+    GRID_TOP_MARGIN, WidgetRecord, WidgetType, compute_grid_columns, compute_grid_left,
+    format_clock_and_date, grid_cell_to_pixel_rect, load_widget_image_data, pick_image_files,
+    pixel_pos_to_grid_cell, pixel_size_to_grid_span, registry_entry, resolve_widget_grid_placement,
+    widget_cells_overlap_any, widget_image_cache_key,
 };
 
 slint::include_modules!();
@@ -572,7 +576,7 @@ impl UiModelCache {
                             activity: s.activity.clone().into(),
                             needs_attention: s.needs_attention,
                             attention_reason: s.attention_reason.clone().into(),
-                            can_open: s.pid.is_some() || !s.working_dir.is_empty() || s.provider_id == "gemini",
+                            can_open: s.pid.is_some() || !s.working_dir.is_empty() || s.provider_id == "gemini" || s.provider_id == "agy",
                             elapsed_time: elapsed_str.into(),
                         }
                     })
@@ -919,10 +923,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Shared configuration state and UI-thread model/icon cache
     let config_arc = Arc::new(Mutex::new(config::load()));
-    // Synchronize saved disabled providers to background AI monitor service
+    // Synchronize saved disabled providers and Notch notification suppression to background AI monitor service
     {
         let cfg = config_arc.lock().unwrap();
         ai_monitor::sync_disabled_providers(&cfg.get_all_disabled_providers());
+        ai_monitor::set_notch_enabled(cfg.notch.enabled);
     }
     let ui_cache = Rc::new(RefCell::new(UiModelCache::default()));
     let hwnd_cell = Arc::new(Mutex::new(HWND(std::ptr::null_mut())));
@@ -931,9 +936,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         let mut cfg = config_arc.lock().unwrap();
         // Always start Orbit on the first (leftmost) workspace on launch
-        if let Some(first_ws) = cfg.workspaces.first() {
-            cfg.active_workspace_id = first_ws.id.clone();
-        }
+        cfg.select_first_workspace_on_startup();
         cfg.active_screen_w = width as i32;
         cfg.active_columns = widgets::compute_grid_columns(width as i32);
         let mut cache = ui_cache.borrow_mut();
@@ -3028,6 +3031,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             refresh_widgets_model(&ui, &cfg, &mut cache);
         });
 
+        let weak_agy_inst = weak.clone();
+        let cfg_agy_inst = cfg_clone.clone();
+        let cache_agy_inst = cache_clone.clone();
+        ui.on_widget_ai_install_agy_hook(move |_wid| {
+            let Some(ui) = weak_agy_inst.upgrade() else { return };
+            if let Err(e) = ai_monitor::install_agy_hook() {
+                log!("ai_monitor: failed to install Antigravity (agy) hook: {e}");
+            }
+            ai_monitor::mark_dirty();
+            let cfg = cfg_agy_inst.lock().unwrap();
+            let mut cache = cache_agy_inst.borrow_mut();
+            refresh_widgets_model(&ui, &cfg, &mut cache);
+        });
+
+        let weak_agy_uninst = weak.clone();
+        let cfg_agy_uninst = cfg_clone.clone();
+        let cache_agy_uninst = cache_clone.clone();
+        ui.on_widget_ai_uninstall_agy_hook(move |_wid| {
+            let Some(ui) = weak_agy_uninst.upgrade() else { return };
+            if let Err(e) = ai_monitor::uninstall_agy_hook() {
+                log!("ai_monitor: failed to uninstall Antigravity (agy) hook: {e}");
+            }
+            ai_monitor::mark_dirty();
+            let cfg = cfg_agy_uninst.lock().unwrap();
+            let mut cache = cache_agy_uninst.borrow_mut();
+            refresh_widgets_model(&ui, &cfg, &mut cache);
+        });
+
         let weak_test = weak.clone();
         let cfg_test = cfg_clone.clone();
         let cache_test = cache_clone.clone();
@@ -3294,6 +3325,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = weak.upgrade() else { return };
             let mut cfg = cfg_clone.lock().unwrap();
             cfg.notch.enabled = !cfg.notch.enabled;
+            ai_monitor::set_notch_enabled(cfg.notch.enabled);
             notch_window::set_visible(cfg.notch.enabled);
             cfg.flush_save();
             let mut cache = cache_clone.borrow_mut();
@@ -3612,14 +3644,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let has_active_sess = guard.sessions.values().any(|s| s.status != ai_monitor::AgentStatus::Completed);
                 drop(guard);
                 // Usage meter text ("resets in", "updated ago") changes per minute.
-                let usage_minute = ai_monitor::current_usage().map(|u| (u.updated_at, now_minute())).unwrap_or_default();
+                let usage_sig: Vec<(String, u64)> = ai_monitor::all_usage()
+                    .into_iter()
+                    .map(|u| (u.provider_id, u.updated_at))
+                    .collect();
+                let usage_minute = if usage_sig.is_empty() { 0 } else { now_minute() };
                 let svc = ai_monitor::get_service();
                 let guard = svc.lock().unwrap();
                 let current_sig = format!(
-                    "{}:{}:{}:{:?}",
+                    "{}:{}:{}:{:?}:{}",
                     guard.sessions.len(),
                     guard.notified_requests.len(),
                     has_active_sess,
+                    usage_sig,
                     usage_minute
                 );
                 drop(guard);
@@ -3664,6 +3701,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut cfg = config_arc.lock().unwrap();
         cfg.flush_save();
     }
+
+    // Stop AI monitor HTTP listener so a restarted instance can re-bind port 28842
+    ai_monitor::shutdown_service();
 
     // Release single-instance mutex before spawning restarted instance
     unsafe {
@@ -3739,26 +3779,32 @@ fn ring_arc(pct: i32) -> String {
 /// provider's usage meter. A provider with usage data but no live session
 /// still gets a group so its limits stay visible.
 fn build_ai_groups(sessions: &[AiAgentSessionUi]) -> Vec<AiProviderGroupUi> {
-    const ORDER: [(&str, &str); 5] = [
+    const ORDER: [(&str, &str); 6] = [
         ("claude_code", "Claude Code"),
         ("codex", "Codex"),
-        ("gemini", "Gemini"),
+        ("agy", "Antigravity"),
         ("aider", "Aider"),
+        ("hermes", "Hermes"),
         ("custom", "Other"),
     ];
-    let usage = ai_monitor::current_usage();
+    let all_usage = ai_monitor::all_usage();
     let mut ids: Vec<String> = ORDER.iter().map(|(id, _)| id.to_string()).collect();
     for s in sessions {
         if !ids.iter().any(|id| *id == s.provider_id.as_str()) {
             ids.push(s.provider_id.to_string());
         }
     }
+    for u in &all_usage {
+        if !u.provider_id.is_empty() && !ids.iter().any(|id| id == &u.provider_id) {
+            ids.push(u.provider_id.clone());
+        }
+    }
     let mut groups = Vec::new();
     for id in ids {
         let members: Vec<AiAgentSessionUi> = sessions.iter().filter(|s| s.provider_id == id.as_str()).cloned().collect();
-        let group_usage = usage
-            .as_ref()
-            .filter(|u| u.provider_id == id)
+        let group_usage = all_usage
+            .iter()
+            .find(|u| u.provider_id == id)
             .map(AiUsageUi::from_snapshot);
         if members.is_empty() && group_usage.is_none() {
             continue;
@@ -4546,6 +4592,7 @@ struct NotchRenderCache {
     last_battery_check: Option<Instant>,
     last_alarms_sig: String,
     last_ai_sig: String,
+    last_ai_prompt_sig: String,
     last_usage_sig: String,
     last_music_thumb_key: String,
     cached_music_thumb: Image,
@@ -4555,8 +4602,12 @@ struct NotchRenderCache {
     cached_shot_count: usize,
     last_shot_status: String,
     last_shot_capturing: bool,
+    last_ocr_busy: bool,
+    last_ocr_status: String,
+    last_weather_sig: String,
     last_logical_size: (i32, i32),
     last_pill_size: (i32, i32),
+    last_written_pill: (f32, f32),
     hwnd_shrink_deadline: Option<(Instant, (i32, i32))>,
     last_vol_check: Option<Instant>,
     last_fullscreen_hidden: bool,
@@ -4568,6 +4619,12 @@ struct NotchRenderCache {
     last_sys_apps_sig: String,
     last_sys_periph_sig: String,
     last_sys_display_sig: String,
+    last_shelf_seq: u64,
+    last_clipboard_seq: u64,
+    last_clipboard_query: String,
+    last_perf_sig: String,
+    last_timers_sig: String,
+    last_world_clock_sig: String,
 }
 
 fn format_mm_ss(secs: f64) -> String {
@@ -4592,7 +4649,10 @@ fn setup_dynamic_notch(
     notch_ui.window().set_position(slint::PhysicalPosition::new(ix, iy));
     notch_ui.window().set_size(slint::PhysicalSize::new(iw, ih));
 
-    // Recover persisted timer & alarms on startup, and start screenshot history/watchers
+    // Recover persisted timer & alarms on startup, start screenshot history/watchers,
+    // and subscribe to system volume/mute events for the compact HUD pill.
+    notch_hud::init();
+    notch_clipboard::init();
     notch_screenshot::init_history_and_watchers();
     {
         let mut cfg = config_arc.lock().unwrap();
@@ -4668,6 +4728,7 @@ fn setup_dynamic_notch(
         let ctrl_c = ctrl_rc.clone();
         let sync = trigger_sync.clone();
         notch_ui.on_collapse_clicked(move || {
+            crate::notch_window::set_keyboard_focus_enabled(false);
             ctrl_c.borrow_mut().collapse();
             sync();
         });
@@ -4676,7 +4737,12 @@ fn setup_dynamic_notch(
         let ctrl_c = ctrl_rc.clone();
         let sync = trigger_sync.clone();
         notch_ui.on_select_tab(move |tab| {
-            ctrl_c.borrow_mut().select_tab(notch::NotchTab::from_str(&tab));
+            let next_tab = notch::NotchTab::from_str(&tab);
+            let keep_nav_focus = crate::notch_window::is_keyboard_nav_active();
+            if next_tab != notch::NotchTab::Ai && !keep_nav_focus {
+                crate::notch_window::set_keyboard_focus_enabled(false);
+            }
+            ctrl_c.borrow_mut().select_tab(next_tab);
             sync();
         });
     }
@@ -4684,8 +4750,11 @@ fn setup_dynamic_notch(
         let ctrl_c = ctrl_rc.clone();
         let sync = trigger_sync.clone();
         notch_ui.on_swipe_tab(move |delta, from_scroll| {
-            ctrl_c.borrow_mut().step_tab(delta, from_scroll);
-            sync();
+            // Scroll gestures fire rapidly; only pay for a full sync when the
+            // page actually advanced instead of on every wheel event.
+            if ctrl_c.borrow_mut().step_tab(delta, from_scroll) {
+                sync();
+            }
         });
     }
     {
@@ -4731,12 +4800,29 @@ fn setup_dynamic_notch(
         notch_ui.on_timer_pause_resume(move || {
             {
                 let mut cfg = cfg_c.lock().unwrap();
-                let running = cfg.notch.active_timer.as_ref().is_some_and(|t| t.running);
-                if running {
-                    ctrl_c.borrow_mut().quick.pause_timer(&mut cfg.notch);
-                } else {
-                    ctrl_c.borrow_mut().quick.resume_timer(&mut cfg.notch);
+                let id = cfg
+                    .notch
+                    .timers
+                    .iter()
+                    .find(|t| t.running)
+                    .or_else(|| cfg.notch.timers.first())
+                    .map(|t| t.id.clone());
+                if let Some(id) = id {
+                    ctrl_c.borrow_mut().quick.toggle_timer(&mut cfg.notch, &id);
+                    cfg.flush_save();
                 }
+            }
+            sync();
+        });
+    }
+    {
+        let cfg_c = config_arc.clone();
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_timer_pause_resume_id(move |id| {
+            {
+                let mut cfg = cfg_c.lock().unwrap();
+                ctrl_c.borrow_mut().quick.toggle_timer(&mut cfg.notch, id.as_str());
                 cfg.flush_save();
             }
             sync();
@@ -4746,10 +4832,10 @@ fn setup_dynamic_notch(
         let cfg_c = config_arc.clone();
         let ctrl_c = ctrl_rc.clone();
         let sync = trigger_sync.clone();
-        notch_ui.on_timer_reset(move || {
+        notch_ui.on_timer_reset_id(move |id| {
             {
                 let mut cfg = cfg_c.lock().unwrap();
-                ctrl_c.borrow_mut().quick.reset_timer(&mut cfg.notch);
+                ctrl_c.borrow_mut().quick.reset_timer(&mut cfg.notch, id.as_str());
                 cfg.flush_save();
             }
             sync();
@@ -4759,12 +4845,28 @@ fn setup_dynamic_notch(
         let cfg_c = config_arc.clone();
         let ctrl_c = ctrl_rc.clone();
         let sync = trigger_sync.clone();
-        notch_ui.on_timer_cancel(move || {
+        notch_ui.on_timer_cancel_id(move |id| {
             {
                 let mut cfg = cfg_c.lock().unwrap();
-                ctrl_c.borrow_mut().quick.cancel_timer(&mut cfg.notch);
+                ctrl_c.borrow_mut().quick.cancel_timer(&mut cfg.notch, id.as_str());
                 cfg.flush_save();
             }
+            sync();
+        });
+    }
+    {
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_stopwatch_toggle(move || {
+            ctrl_c.borrow_mut().quick.toggle_stopwatch();
+            sync();
+        });
+    }
+    {
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_stopwatch_reset(move || {
+            ctrl_c.borrow_mut().quick.reset_stopwatch();
             sync();
         });
     }
@@ -4787,6 +4889,23 @@ fn setup_dynamic_notch(
                     String::new(),
                     repeat_days,
                     None,
+                );
+                cfg.flush_save();
+            }
+            sync();
+        });
+    }
+    {
+        let cfg_c = config_arc.clone();
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_reminder_add(move |minutes| {
+            {
+                let mut cfg = cfg_c.lock().unwrap();
+                ctrl_c.borrow_mut().quick.add_reminder(
+                    &mut cfg.notch,
+                    minutes.max(1) as u64,
+                    String::new(),
                 );
                 cfg.flush_save();
             }
@@ -4863,7 +4982,68 @@ fn setup_dynamic_notch(
         let ctrl_c = ctrl_rc.clone();
         let sync = trigger_sync.clone();
         notch_ui.on_ai_acknowledge_attention(move || {
+            notch_window::set_keyboard_focus_enabled(false);
             ctrl_c.borrow_mut().acknowledge_ai_attention();
+            sync();
+        });
+    }
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_ai_respond_prompt(move |prompt_id, response_text| {
+            notch_window::set_keyboard_focus_enabled(false);
+            ai_monitor::respond_to_prompt(&prompt_id, &response_text);
+            sync();
+        });
+    }
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_ai_dismiss_prompt(move |prompt_id| {
+            notch_window::set_keyboard_focus_enabled(false);
+            ai_monitor::dismiss_pending_prompt(&prompt_id);
+            sync();
+        });
+    }
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_ai_clear_prompts(move || {
+            notch_window::set_keyboard_focus_enabled(false);
+            ai_monitor::clear_pending_prompts();
+            sync();
+        });
+    }
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_ai_prompt_input_focus(move |focused| {
+            if focused {
+                notch_window::clear_keyboard_nav();
+            }
+            notch_window::set_keyboard_focus_enabled(focused);
+            sync();
+        });
+    }
+    {
+        let weak = notch_ui.as_weak();
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_ai_toast_clicked(move || {
+            let prompt_id = ctrl_c.borrow_mut().open_ai_toast();
+            if let Some(ui) = weak.upgrade() {
+                if let Some(pid) = prompt_id {
+                    let items = ai_monitor::get_pending_prompts();
+                    if let Some(pos) = items.iter().position(|p| p.id == pid) {
+                        ui.set_ai_subtab(1);
+                        ui.set_ai_prompt_active_index(pos as i32);
+                    }
+                }
+            }
+            sync();
+        });
+    }
+    {
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_ai_toast_dismiss(move || {
+            ctrl_c.borrow_mut().dismiss_ai_toast();
             sync();
         });
     }
@@ -4990,6 +5170,7 @@ fn setup_dynamic_notch(
                 ctrl.compact_vol_open = !ctrl.compact_vol_open;
                 if ctrl.compact_vol_open {
                     ctrl.compact_shot_menu_open = false;
+                    ctrl.compact_ai_usage_open = false;
                 }
             }
             sync();
@@ -5022,9 +5203,43 @@ fn setup_dynamic_notch(
                 ctrl.compact_shot_menu_open = !ctrl.compact_shot_menu_open;
                 if ctrl.compact_shot_menu_open {
                     ctrl.compact_vol_open = false;
+                    ctrl.compact_ai_usage_open = false;
                 }
             }
             sync();
+        });
+    }
+    {
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_compact_ai_usage_toggle(move || {
+            {
+                let mut ctrl = ctrl_c.borrow_mut();
+                ctrl.compact_ai_usage_open = !ctrl.compact_ai_usage_open;
+                if ctrl.compact_ai_usage_open {
+                    ctrl.compact_vol_open = false;
+                    ctrl.compact_shot_menu_open = false;
+                }
+            }
+            sync();
+        });
+    }
+    {
+        let ctrl_c = ctrl_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_compact_ai_usage_close(move || {
+            let changed = {
+                let mut ctrl = ctrl_c.borrow_mut();
+                if ctrl.compact_ai_usage_open {
+                    ctrl.compact_ai_usage_open = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                sync();
+            }
         });
     }
 
@@ -5140,14 +5355,18 @@ fn setup_dynamic_notch(
             notch_dnd::open_recycle_bin();
         });
     }
+    // File Shelf callbacks (drag out, open, remove)
     {
         let weak = notch_ui.as_weak();
         let rc_c = rcache_rc.clone();
         let sync = trigger_sync.clone();
-        notch_ui.on_library_item_drag(move |id| {
-            let Some(path) = notch_screenshot::get_history_file_path(id.as_str()) else {
+        notch_ui.on_shelf_item_drag(move |id| {
+            if !notch_dnd::begin_shelf_file_drag(id.as_str()) {
                 return;
-            };
+            }
+            let is_image = notch_shelf::get_path(id.as_str())
+                .map(|p| notch_shelf::item_kind(&p) == "image")
+                .unwrap_or(false);
             // Keep expanded height intact (zero cropping!) and symmetrically widen HWND
             // to reveal the top-left Trash button while OLE DoDragDrop runs.
             let cur_h = weak
@@ -5157,6 +5376,8 @@ fn setup_dynamic_notch(
             if let Some(win) = weak.upgrade() {
                 win.set_drag_trash_visible(true);
                 win.set_drag_over_trash(false);
+                win.set_drag_over_ocr(false);
+                win.set_image_drag_active(is_image);
             }
             {
                 let mut rc = rc_c.borrow_mut();
@@ -5165,10 +5386,97 @@ fn setup_dynamic_notch(
                 rc.last_pill_size = (480 + 96, cur_h);
             }
             notch_window::set_logical_bounds(480 + 96, cur_h);
-
-            notch_dnd::start_library_file_drag(path, id.to_string());
-
+            // Let Slint paint the OCR drop pill before OLE's modal drag loop
+            // blocks the UI thread. OLE itself stays on the UI thread so native
+            // drag/drop keeps working reliably.
             sync();
+            let sync_after = sync.clone();
+            Timer::single_shot(Duration::from_millis(60), move || {
+                notch_dnd::run_prepared_drag();
+                sync_after();
+            });
+        });
+    }
+    {
+        notch_ui.on_shelf_item_open(move |id| {
+            notch_shelf::open_item(id.as_str());
+        });
+    }
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_shelf_item_remove(move |id| {
+            notch_shelf::remove(id.as_str());
+            sync();
+        });
+    }
+    // Clipboard history callbacks (search, paste, copy, remove, clear)
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_clipboard_query_changed(move |_q| {
+            sync();
+        });
+    }
+    {
+        notch_ui.on_clipboard_item_paste(move |id| {
+            let _ = notch_clipboard::paste_item(id.as_str());
+        });
+    }
+    {
+        notch_ui.on_clipboard_item_copy(move |id| {
+            let _ = notch_clipboard::copy_item(id.as_str());
+        });
+    }
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_clipboard_item_remove(move |id| {
+            notch_clipboard::remove(id.as_str());
+            sync();
+        });
+    }
+    {
+        let sync = trigger_sync.clone();
+        notch_ui.on_clipboard_clear(move || {
+            notch_clipboard::clear();
+            sync();
+        });
+    }
+    {
+        let weak = notch_ui.as_weak();
+        let rc_c = rcache_rc.clone();
+        let sync = trigger_sync.clone();
+        notch_ui.on_library_item_drag(move |id| {
+            let Some(path) = notch_screenshot::get_history_file_path(id.as_str()) else {
+                return;
+            };
+            if !notch_dnd::begin_library_file_drag(path.clone(), id.to_string()) {
+                return;
+            }
+            let is_image = notch_shelf::item_kind(&path) == "image";
+            // Keep expanded height intact (zero cropping!) and symmetrically widen HWND
+            // to reveal the top-left Trash button while OLE DoDragDrop runs.
+            let cur_h = weak
+                .upgrade()
+                .map(|w| (w.get_pill_h().round() as i32).max(204))
+                .unwrap_or(204);
+            if let Some(win) = weak.upgrade() {
+                win.set_drag_trash_visible(true);
+                win.set_drag_over_trash(false);
+                win.set_drag_over_ocr(false);
+                win.set_image_drag_active(is_image);
+            }
+            {
+                let mut rc = rc_c.borrow_mut();
+                rc.hwnd_shrink_deadline = None;
+                rc.last_logical_size = (480 + 96, cur_h);
+                rc.last_pill_size = (480 + 96, cur_h);
+            }
+            notch_window::set_logical_bounds(480 + 96, cur_h);
+            sync();
+            let sync_after = sync.clone();
+            Timer::single_shot(Duration::from_millis(60), move || {
+                notch_dnd::run_prepared_drag();
+                sync_after();
+            });
         });
     }
     {
@@ -5195,7 +5503,6 @@ fn setup_dynamic_notch(
             sync();
         });
     }
-
     // Initial sync and show
     trigger_sync();
     notch_ui.show()?;
@@ -5244,15 +5551,30 @@ fn sync_notch_ui(
         ui.set_global_font_family(cfg.settings.global_font_family.as_str().into());
     }
 
+    if crate::notch_window::take_hotkey_request() {
+        if !cfg.notch.enabled {
+            cfg.notch.enabled = true;
+            ai_monitor::set_notch_enabled(true);
+            cfg.flush_save();
+        }
+        ctrl.hidden = false;
+        let current_tab = ctrl.active_tab;
+        ctrl.select_tab(current_tab);
+        crate::notch_window::begin_keyboard_nav();
+    }
+
     if !force {
         if tray::take_show_notch_request() {
             if !cfg.notch.enabled {
                 cfg.notch.enabled = true;
+                ai_monitor::set_notch_enabled(true);
                 cfg.flush_save();
             }
             ctrl.reveal_from_hidden();
         }
     }
+
+    ai_monitor::set_notch_enabled(cfg.notch.enabled);
 
     if !cfg.notch.enabled {
         if !rcache.last_fullscreen_hidden {
@@ -5262,26 +5584,58 @@ fn sync_notch_ui(
         return;
     }
 
+    // Refresh the lightweight Home weather chip in the background (non-blocking).
+    let weather = notch_weather::get_weather(true);
+    let weather_sig = weather
+        .as_ref()
+        .map(|w| format!("{}|{}|{}", w.temp_c, w.code, w.description))
+        .unwrap_or_default();
+    if force || weather_sig != rcache.last_weather_sig {
+        rcache.last_weather_sig = weather_sig;
+        if let Some(w) = weather {
+            let temp = w.temp_text();
+            let text = if w.description.is_empty() || w.description == "Unknown" {
+                temp
+            } else {
+                format!("{temp} {}", w.description)
+            };
+            ui.set_has_weather(true);
+            ui.set_weather_text(text.into());
+        } else {
+            ui.set_has_weather(false);
+            ui.set_weather_text("".into());
+        }
+    }
+
     if !force {
         let cur_pill_w = ui.get_pill_w().round().max(124.0) as i32;
         let cur_pill_h = ui.get_pill_h().round().max(12.0) as i32;
         let include_wings = ctrl.cursor_over_notch
             || ctrl.compact_shot_menu_open
             || notch_dnd::is_drag_trash_visible();
-        let full_height = ctrl.compact_vol_open || ctrl.compact_shot_menu_open;
+        let full_height = ctrl.compact_vol_open
+            || ctrl.compact_shot_menu_open
+            || ctrl.compact_ai_usage_open;
         let over_now = notch_window::is_cursor_over_active_notch(cur_pill_w, include_wings);
         ctrl.sync_cursor_presence(over_now);
         let next_wings = ctrl.cursor_over_notch
             || ctrl.compact_shot_menu_open
             || notch_dnd::is_drag_trash_visible();
-        notch_window::set_interactive_region(cur_pill_w, cur_pill_h, next_wings, full_height);
+        let next_compact_ai_badge = ctrl.cursor_over_notch
+            && ui.get_compact_ai_active()
+            && ctrl.quick.ringing.is_none();
+        let next_full_height = full_height || next_compact_ai_badge;
+        notch_window::set_interactive_region(cur_pill_w, cur_pill_h, next_wings, next_full_height);
 
-        // Dismiss compact volume dropdown & AI limits dropdown when user clicks outside the notch window
+        // Dismiss compact volume dropdown, compact AI usage popover & AI limits dropdown when user clicks outside the notch window
         let clicked_outside = !notch_window::is_cursor_inside_notch()
             && notch_window::is_any_mouse_button_down();
         if clicked_outside {
             if ctrl.compact_vol_open {
                 ctrl.compact_vol_open = false;
+            }
+            if ctrl.compact_ai_usage_open {
+                ctrl.compact_ai_usage_open = false;
             }
             if !ui.get_expanded_ai_usage_provider().is_empty() {
                 ui.set_expanded_ai_usage_provider("".into());
@@ -5306,7 +5660,10 @@ fn sync_notch_ui(
 
     // 3. Respect fullscreen games / videos unless a critical alarm/timer is ringing
     let fs_active = notch_window::is_fullscreen_foreground();
-    let should_hide_for_fs = fs_active && ctrl.quick.ringing.is_none() && !notch_screenshot::is_capturing();
+    let should_hide_for_fs = fs_active
+        && ctrl.quick.ringing.is_none()
+        && !notch_screenshot::is_capturing()
+        && !notch_window::is_keyboard_nav_active();
     if should_hide_for_fs != rcache.last_fullscreen_hidden {
         rcache.last_fullscreen_hidden = should_hide_for_fs;
         if !notch_screenshot::is_capturing() {
@@ -5325,25 +5682,32 @@ fn sync_notch_ui(
             | notch::NotchVisualMode::Attention
     );
     let shot_latest = notch_screenshot::latest_result();
-    let has_shot_history = rcache.cached_shot_count > 0 || shot_latest.is_some();
+    let has_shot_history = rcache.cached_shot_count > 0;
 
     let drag_trash_visible = notch_dnd::is_drag_trash_visible();
     let drag_over_trash = notch_dnd::is_drag_over_trash();
+    let drag_over_shelf = notch_dnd::is_drag_over_shelf();
+    let image_drag_active = notch_dnd::is_image_drag_active();
+    let drag_over_ocr = notch_dnd::is_drag_over_ocr();
 
     // 4. Smooth physical grow/shrink coordination between Slint pill and Win32 HWND:
     //    - When growing: expand transparent HWND immediately, then Slint smoothly grows `pill-w/h`.
     //    - When shrinking: Slint smoothly shrinks `pill-w/h` inside the current transparent HWND,
     //      and the HWND shrinks 240ms later once the shrink animation finishes.
+    let compact_ai_badge_visible = ctrl.cursor_over_notch
+        && ui.get_compact_ai_active()
+        && ctrl.quick.ringing.is_none();
     let target_size = ctrl.desired_logical_size_with_media(
         visual_mode,
         has_shot_history,
         track.has_media,
         drag_trash_visible,
+        compact_ai_badge_visible,
     );
     let pill_target = match visual_mode {
         notch::NotchVisualMode::Hidden => (124, 12),
         notch::NotchVisualMode::Compact => {
-            (ctrl.compact_pill_width(), ctrl.compact_pill_height(track.has_media))
+            (ctrl.compact_pill_width_with_context(track.has_media, ui.get_compact_ai_active()), ctrl.compact_pill_height(track.has_media))
         }
         notch::NotchVisualMode::Expanded
         | notch::NotchVisualMode::Activity
@@ -5364,16 +5728,29 @@ fn sync_notch_ui(
             rcache.hwnd_shrink_deadline = Some((Instant::now() + Duration::from_millis(450), target_size));
         }
     }
-    if (ui.get_pill_w() - pill_target.0 as f32).abs() > 0.5 {
-        ui.set_pill_w(pill_target.0 as f32);
-    }
-    if (ui.get_pill_h() - pill_target.1 as f32).abs() > 0.5 {
-        ui.set_pill_h(pill_target.1 as f32);
+    // Only (re)write the animated pill size when the *target* changes. Comparing
+    // against the live animated value made the 150ms tick re-issue the same target
+    // mid-animation, which visibly stuttered the expand/collapse easing.
+    let pill_w_target = pill_target.0 as f32;
+    let pill_h_target = pill_target.1 as f32;
+    let pill_target_dirty = (rcache.last_written_pill.0 - pill_w_target).abs() > 0.5
+        || (rcache.last_written_pill.1 - pill_h_target).abs() > 0.5;
+    if force || pill_target_dirty {
+        rcache.last_written_pill = (pill_w_target, pill_h_target);
+        if (ui.get_pill_w() - pill_w_target).abs() > 0.5 {
+            ui.set_pill_w(pill_w_target);
+        }
+        if (ui.get_pill_h() - pill_h_target).abs() > 0.5 {
+            ui.set_pill_h(pill_h_target);
+        }
     }
     let interactive_wings = ctrl.cursor_over_notch
         || ctrl.compact_shot_menu_open
         || drag_trash_visible;
-    let interactive_full_h = ctrl.compact_vol_open || ctrl.compact_shot_menu_open;
+    let interactive_full_h = ctrl.compact_vol_open
+        || ctrl.compact_shot_menu_open
+        || ctrl.compact_ai_usage_open
+        || compact_ai_badge_visible;
     notch_window::set_interactive_region(
         pill_target.0,
         pill_target.1,
@@ -5384,6 +5761,13 @@ fn sync_notch_ui(
     if ui.get_compact_vol_open() != (ctrl.compact_vol_open && compact_mode) {
         ui.set_compact_vol_open(ctrl.compact_vol_open && compact_mode);
     }
+    let show_compact_ai_pop = ctrl.compact_ai_usage_open
+        && compact_mode
+        && ui.get_compact_ai_active()
+        && ui.get_compact_ai_group().has_usage;
+    if ui.get_compact_ai_usage_open() != show_compact_ai_pop {
+        ui.set_compact_ai_usage_open(show_compact_ai_pop);
+    }
     let show_hover_controls = ctrl.cursor_over_notch && !is_hidden;
     if ui.get_compact_hovered() != show_hover_controls {
         ui.set_compact_hovered(show_hover_controls);
@@ -5391,9 +5775,77 @@ fn sync_notch_ui(
     if ui.get_compact_shot_menu_open() != (ctrl.compact_shot_menu_open && !is_hidden) {
         ui.set_compact_shot_menu_open(ctrl.compact_shot_menu_open && !is_hidden);
     }
+
+    // Library File Shelf drag-over highlight
+    if ui.get_drag_over_shelf() != drag_over_shelf {
+        ui.set_drag_over_shelf(drag_over_shelf);
+    }
+    if ui.get_image_drag_active() != image_drag_active {
+        ui.set_image_drag_active(image_drag_active);
+    }
+    if ui.get_drag_over_ocr() != drag_over_ocr {
+        ui.set_drag_over_ocr(drag_over_ocr);
+    }
+
+    // Text clipboard history (Clipboard page, live search)
+    let cb_query = ui.get_clipboard_query().to_string();
+    let cb_seq = notch_clipboard::seq();
+    if force || cb_seq != rcache.last_clipboard_seq || cb_query != rcache.last_clipboard_query {
+        rcache.last_clipboard_seq = cb_seq;
+        rcache.last_clipboard_query = cb_query.clone();
+        let entries = notch_clipboard::search(&cb_query, 20);
+        let ui_items: Vec<NotchClipboardItemUi> = entries
+            .into_iter()
+            .map(|e| NotchClipboardItemUi {
+                id: e.id.into(),
+                preview: notch_clipboard::make_preview(&e.text).into(),
+                meta: notch_clipboard::make_meta(&e.text).into(),
+            })
+            .collect();
+        ui.set_clipboard_items(ModelRc::from(Rc::new(VecModel::from(ui_items))));
+        let total = notch_clipboard::count() as i32;
+        if ui.get_clipboard_total() != total {
+            ui.set_clipboard_total(total);
+        }
+    }
+    let hud_active = ctrl.hud_active() && compact_mode;
+    if ui.get_hud_active() != hud_active {
+        ui.set_hud_active(hud_active);
+    }
+    if let Some(ref hud) = ctrl.hud {
+        let kind_s = hud.kind.as_str();
+        if ui.get_hud_kind().as_str() != kind_s {
+            ui.set_hud_kind(kind_s.into());
+        }
+        if ui.get_hud_percent() != hud.percent {
+            ui.set_hud_percent(hud.percent);
+        }
+        if ui.get_hud_muted() != hud.muted {
+            ui.set_hud_muted(hud.muted);
+        }
+    }
     let toast_active = ctrl.track_toast_active() && track.has_media && compact_mode;
     if ui.get_track_toast_active() != toast_active {
         ui.set_track_toast_active(toast_active);
+    }
+    let ai_toast_active = ctrl.ai_toast_active() && compact_mode;
+    if ui.get_ai_toast_active() != ai_toast_active {
+        ui.set_ai_toast_active(ai_toast_active);
+    }
+    if let Some(ref toast) = ctrl.ai_toast {
+        let kind_s = toast.notification.kind.as_str();
+        if ui.get_ai_toast_kind().as_str() != kind_s {
+            ui.set_ai_toast_kind(kind_s.into());
+        }
+        if ui.get_ai_toast_provider_id().as_str() != toast.notification.provider_id {
+            ui.set_ai_toast_provider_id(toast.notification.provider_id.clone().into());
+        }
+        if ui.get_ai_toast_title().as_str() != toast.notification.title {
+            ui.set_ai_toast_title(toast.notification.title.clone().into());
+        }
+        if ui.get_ai_toast_message().as_str() != toast.notification.message {
+            ui.set_ai_toast_message(toast.notification.message.clone().into());
+        }
     }
     let greeting_active = ctrl.greeting_active() && compact_mode;
     if ui.get_greeting_active() != greeting_active {
@@ -5447,6 +5899,10 @@ fn sync_notch_ui(
     if ui.get_attention_active() != attn_active {
         ui.set_attention_active(attn_active);
     }
+    let nav_active = crate::notch_window::is_keyboard_nav_active();
+    if ui.get_keyboard_nav_enabled() != nav_active {
+        ui.set_keyboard_nav_enabled(nav_active);
+    }
 
     // 5. Clock & Date (reuses `widgets::format_clock_and_date`)
     let fmt = notch_quick::format_notch_clock(cfg.notch.use_24h, cfg.notch.show_weekday);
@@ -5465,6 +5921,30 @@ fn sync_notch_ui(
         rcache.last_clock_sig = clock_sig;
         ui.set_clock_time(time_display.into());
         ui.set_clock_date(date_display.into());
+    }
+
+    // 5b. World clock strip (refreshed once per minute, DST-aware). Only built
+    // while the Home page is actually visible; zone lookups are cached per process.
+    if expanded && ctrl.active_tab == notch::NotchTab::Home {
+        let minute_bucket = notch_quick::now_epoch_secs() / 60;
+        let world_sig = format!("{minute_bucket}|{}", cfg.notch.use_24h);
+        if world_sig != rcache.last_world_clock_sig {
+            rcache.last_world_clock_sig = world_sig;
+            let ui_clocks: Vec<NotchWorldClockUi> = notch_quick::world_clock_times(cfg.notch.use_24h)
+                .into_iter()
+                .map(|w| NotchWorldClockUi {
+                    label: w.label.into(),
+                    time_text: w.time_text.into(),
+                })
+                .collect();
+            if ui_clocks.len() == ui.get_world_clocks().row_count() {
+                for (i, wc) in ui_clocks.into_iter().enumerate() {
+                    ui.get_world_clocks().set_row_data(i, wc);
+                }
+            } else {
+                ui.set_world_clocks(ModelRc::from(Rc::new(VecModel::from(ui_clocks))));
+            }
+        }
     }
 
     // 6. Battery status (polled every 15s, completely hidden on desktops without battery)
@@ -5501,25 +5981,123 @@ fn sync_notch_ui(
         ui.set_ringing_active(false);
     }
 
-    if let Some(ref t) = cfg.notch.active_timer {
-        let rem_secs = notch_quick::QuickInfoEngine::timer_remaining_secs(&cfg.notch).unwrap_or(0);
-        let rem_text = notch_quick::format_countdown(rem_secs);
-        let prog = if t.total_secs > 0 {
-            1.0 - (rem_secs as f32 / t.total_secs as f32)
+    // 7b. Multiple countdown timers + stopwatch. The list model is only rebuilt
+    // while the Timer page is visible, and ticking timers update rows in place so
+    // Slint never re-instantiates the whole list every second.
+    if expanded && ctrl.active_tab == notch::NotchTab::Quick {
+        let timers_sig: String = cfg
+            .notch
+            .timers
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}:{}:{}:{}:{}:{};",
+                    t.id,
+                    t.label,
+                    t.total_secs,
+                    t.running,
+                    t.finished,
+                    notch_quick::timer_remaining_secs(t)
+                )
+            })
+            .collect();
+        if force || timers_sig != rcache.last_timers_sig {
+            rcache.last_timers_sig = timers_sig;
+            let ui_timers: Vec<NotchTimerUi> = cfg
+                .notch
+                .timers
+                .iter()
+                .map(|t| {
+                    let rem = notch_quick::timer_remaining_secs(t);
+                    let prog = if t.total_secs > 0 {
+                        1.0 - (rem as f32 / t.total_secs as f32)
+                    } else {
+                        1.0
+                    };
+                    let label = if t.label.is_empty() {
+                        format!("{} min timer", (t.total_secs / 60).max(1))
+                    } else {
+                        t.label.clone()
+                    };
+                    NotchTimerUi {
+                        id: t.id.clone().into(),
+                        label: label.into(),
+                        remaining_text: if t.finished {
+                            "Finished".to_string()
+                        } else {
+                            notch_quick::format_countdown(rem)
+                        }
+                        .into(),
+                        running: t.running,
+                        finished: t.finished,
+                        paused: !t.running && !t.finished,
+                        progress: prog.clamp(0.0, 1.0),
+                    }
+                })
+                .collect();
+            let old_timers = ui.get_timer_items();
+            let same_rows = old_timers.row_count() == ui_timers.len()
+                && ui_timers.iter().enumerate().all(|(i, t)| {
+                    old_timers
+                        .row_data(i)
+                        .map(|old| old.id == t.id)
+                        .unwrap_or(false)
+                });
+            if same_rows {
+                for (i, t) in ui_timers.into_iter().enumerate() {
+                    old_timers.set_row_data(i, t);
+                }
+            } else {
+                ui.set_timer_items(ModelRc::from(Rc::new(VecModel::from(ui_timers))));
+            }
+        }
+    }
+
+    let any_running = notch_quick::any_timer_running(&cfg.notch);
+    let any_finished = cfg.notch.timers.iter().any(|t| t.finished);
+    let timer_exists = !cfg.notch.timers.is_empty();
+    if ui.get_timer_exists() != timer_exists {
+        ui.set_timer_exists(timer_exists);
+    }
+    if ui.get_timer_running() != any_running {
+        ui.set_timer_running(any_running);
+    }
+    if ui.get_timer_finished() != any_finished {
+        ui.set_timer_finished(any_finished);
+    }
+    let display_timer = cfg
+        .notch
+        .timers
+        .iter()
+        .filter(|t| t.running)
+        .min_by_key(|t| notch_quick::timer_remaining_secs(t))
+        .or_else(|| cfg.notch.timers.first());
+    if let Some(t) = display_timer {
+        let rem = notch_quick::timer_remaining_secs(t);
+        let rem_text = if t.finished {
+            "00:00".to_string()
         } else {
-            1.0
+            notch_quick::format_countdown(rem)
         };
-        ui.set_timer_exists(true);
-        ui.set_timer_running(t.running);
-        ui.set_timer_finished(t.finished);
         if ui.get_timer_remaining_text().as_str() != rem_text {
             ui.set_timer_remaining_text(rem_text.into());
         }
+        let prog = if t.total_secs > 0 {
+            1.0 - (rem as f32 / t.total_secs as f32)
+        } else {
+            1.0
+        };
         ui.set_timer_progress(prog.clamp(0.0, 1.0));
-    } else if ui.get_timer_exists() {
-        ui.set_timer_exists(false);
-        ui.set_timer_running(false);
-        ui.set_timer_finished(false);
+    }
+
+    if expanded && ctrl.active_tab == notch::NotchTab::Quick {
+        if ui.get_stopwatch_running() != ctrl.quick.stopwatch_running() {
+            ui.set_stopwatch_running(ctrl.quick.stopwatch_running());
+        }
+        let sw_text = notch_quick::format_stopwatch(ctrl.quick.stopwatch_elapsed_ms());
+        if ui.get_stopwatch_text().as_str() != sw_text {
+            ui.set_stopwatch_text(sw_text.into());
+        }
     }
 
     // 8. Alarms list (only rebuild VecModel when changed)
@@ -5534,7 +6112,7 @@ fn sync_notch_ui(
             )
         })
         .collect();
-    if force || alarms_sig != rcache.last_alarms_sig {
+    if alarms_sig != rcache.last_alarms_sig {
         rcache.last_alarms_sig = alarms_sig;
         let ui_alarms: Vec<NotchAlarmUi> = cfg
             .notch
@@ -5553,13 +6131,23 @@ fn sync_notch_ui(
     }
 
     // 9. AI Agent Activity & Usage Monitor grouped per AI provider (reuses `ai_monitor`)
-    let usage_opt = ai_monitor::current_usage();
-    let usage_sig = match &usage_opt {
-        Some(u) => format!(
-            "{}:{}:{:?}:{:?}:{:?}:{:?}:{}",
-            u.provider_id, u.provider_name, u.five_hour, u.seven_day, u.context_percent, u.session_cost_usd, u.updated_at
-        ),
-        None => "none".to_string(),
+    let now_s = notch_quick::now_epoch_secs();
+    let all_usage = ai_monitor::all_usage();
+    let usage_sig = if all_usage.is_empty() {
+        "none".to_string()
+    } else {
+        let minute_bucket = now_s / 60;
+        let parts = all_usage
+            .iter()
+            .map(|u| {
+                format!(
+                    "{}:{}:{:?}:{:?}:{:?}:{:?}:{}",
+                    u.provider_id, u.provider_name, u.five_hour, u.seven_day, u.context_percent, u.session_cost_usd, u.updated_at
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        format!("{parts}@{minute_bucket}")
     };
 
     let (ai_sig, ai_sessions_raw, ai_active_cnt, ai_attn_cnt) = {
@@ -5602,7 +6190,7 @@ fn sync_notch_ui(
                     status: s.status.as_str().into(),
                     activity: s.activity.clone().into(),
                     needs_attention: s.needs_attention,
-                    can_open: s.pid.is_some() || !s.working_dir.is_empty() || s.provider_id == "gemini",
+                    can_open: s.pid.is_some() || !s.working_dir.is_empty() || s.provider_id == "gemini" || s.provider_id == "agy",
                 },
             ));
         }
@@ -5611,17 +6199,21 @@ fn sync_notch_ui(
     };
 
     let combined_ai_sig = format!("{ai_sig}|{usage_sig}");
-    if force || combined_ai_sig != rcache.last_ai_sig {
+    // Signature-gated only: rebuilding the AI session/group models re-creates the
+    // whole Slint element tree, so doing it on every mouse event caused visible
+    // stutter. Any real change is already reflected in the signature.
+    if combined_ai_sig != rcache.last_ai_sig {
         rcache.last_ai_sig = combined_ai_sig;
         rcache.last_usage_sig = usage_sig;
         ui.set_ai_active_count(ai_active_cnt);
         ui.set_ai_attention_count(ai_attn_cnt);
 
-        const ORDER: [(&str, &str); 5] = [
+        const ORDER: [(&str, &str); 6] = [
             ("claude_code", "Claude Code"),
             ("codex", "Codex"),
-            ("gemini", "Gemini"),
+            ("agy", "Antigravity"),
             ("aider", "Aider"),
+            ("hermes", "Hermes"),
             ("custom", "Other"),
         ];
         let mut provider_ids: Vec<String> = ORDER.iter().map(|(id, _)| id.to_string()).collect();
@@ -5630,7 +6222,7 @@ fn sync_notch_ui(
                 provider_ids.push(pid.clone());
             }
         }
-        if let Some(ref u) = usage_opt {
+        for u in &all_usage {
             if !u.provider_id.is_empty() && !provider_ids.iter().any(|x| x == &u.provider_id) {
                 provider_ids.push(u.provider_id.clone());
             }
@@ -5644,7 +6236,7 @@ fn sync_notch_ui(
                 .filter(|(id, _, _)| id == &pid)
                 .map(|(_, _, ui_s)| ui_s.clone())
                 .collect();
-            let group_usage = usage_opt.as_ref().filter(|u| u.provider_id == pid);
+            let group_usage = all_usage.iter().find(|u| u.provider_id == pid);
             if members.is_empty() && group_usage.is_none() {
                 continue;
             }
@@ -5664,6 +6256,7 @@ fn sync_notch_ui(
             let (
                 has_usage,
                 usage_text,
+                usage_num,
                 usage_detail,
                 usage_window,
                 usage_reset,
@@ -5681,6 +6274,7 @@ fn sync_notch_ui(
                 let mut parts = Vec::new();
                 let mut details = Vec::new();
                 let mut primary_pct = 0.0f32;
+                let mut primary_num = String::new();
                 let mut got_pct = false;
                 let mut win_label = String::new();
                 let mut reset_label = String::new();
@@ -5708,6 +6302,7 @@ fn sync_notch_ui(
                     };
                     details.push(format!("5h {:.0}%{}", p, reset_str));
                     primary_pct = p;
+                    primary_num = format!("{:.0}", p);
                     got_pct = true;
                     win_label = "Session limit (5 hours)".to_string();
                     has_5h = true;
@@ -5716,6 +6311,11 @@ fn sync_notch_ui(
                     if !reset_short.is_empty() {
                         rst_5h = format!("Resets in {reset_short}");
                         reset_label = rst_5h.clone();
+                    } else if matches!(w5.resets_at, Some(r) if r <= now_s) {
+                        rst_5h = "Reset · waiting for update".to_string();
+                        if reset_label.is_empty() {
+                            reset_label = rst_5h.clone();
+                        }
                     }
                 }
                 if let Some(ref w7) = u.seven_day {
@@ -5736,10 +6336,13 @@ fn sync_notch_ui(
                     num_7d = format!("{:.0}", p);
                     if !reset_short.is_empty() {
                         rst_7d = format!("Resets in {reset_short}");
+                    } else if matches!(w7.resets_at, Some(r) if r <= now_s) {
+                        rst_7d = "Reset · waiting for update".to_string();
                     }
                     if !got_pct {
                         parts.push(format!("{:.0}%", p));
                         primary_pct = p;
+                        primary_num = format!("{:.0}", p);
                         got_pct = true;
                         win_label = "Weekly limit (7 days)".to_string();
                         reset_label = rst_7d.clone();
@@ -5750,6 +6353,7 @@ fn sync_notch_ui(
                     if !got_pct {
                         parts.push(format!("{:.0}%", ctx));
                         primary_pct = ctx;
+                        primary_num = format!("{:.0}", ctx);
                         got_pct = true;
                         win_label = "Context".to_string();
                     }
@@ -5768,6 +6372,7 @@ fn sync_notch_ui(
                 (
                     !details.is_empty(),
                     parts.join(" "),
+                    primary_num,
                     details.join(" · "),
                     win_label,
                     reset_label,
@@ -5785,6 +6390,7 @@ fn sync_notch_ui(
             } else {
                 (
                     false,
+                    String::new(),
                     String::new(),
                     String::new(),
                     String::new(),
@@ -5807,6 +6413,7 @@ fn sync_notch_ui(
                 provider_name: pname.into(),
                 has_usage,
                 usage_text: usage_text.into(),
+                usage_num: usage_num.into(),
                 usage_detail: usage_detail.into(),
                 usage_window: usage_window.into(),
                 usage_reset: usage_reset.into(),
@@ -5837,11 +6444,118 @@ fn sync_notch_ui(
             })
             .collect();
 
+        let active_compact_pid = ai_sessions_raw.first().map(|(pid, _, _)| pid.clone());
         let flat_sessions: Vec<NotchAiSessionUi> =
             ai_sessions_raw.into_iter().map(|(_, _, s)| s).collect();
+        // Refresh open usage popover properties live when usage values update
+        let open_pid = ui.get_expanded_ai_usage_provider().to_string();
+        if !open_pid.is_empty() {
+            if let Some(g) = groups_ui.iter().find(|g| g.provider_id.as_str() == open_pid) {
+                ui.set_popup_ai_pct(g.usage_pct);
+                ui.set_popup_ai_text(g.usage_text.clone());
+                ui.set_popup_ai_num(if g.usage_num.is_empty() { "0".into() } else { g.usage_num.clone() });
+                ui.set_popup_ai_window(g.usage_window.clone());
+                ui.set_popup_ai_reset(g.usage_reset.clone());
+                ui.set_popup_ai_has_5h(g.has_5h);
+                ui.set_popup_ai_5h_pct(g.usage_5h_pct);
+                ui.set_popup_ai_5h_num(g.usage_5h_num.clone());
+                ui.set_popup_ai_5h_reset(g.usage_5h_reset.clone());
+                ui.set_popup_ai_has_7d(g.has_7d);
+                ui.set_popup_ai_7d_pct(g.usage_7d_pct);
+                ui.set_popup_ai_7d_num(g.usage_7d_num.clone());
+                ui.set_popup_ai_7d_reset(g.usage_7d_reset.clone());
+            } else {
+                ui.set_expanded_ai_usage_provider("".into());
+            }
+        }
+
         ui.set_ai_sessions(ModelRc::from(Rc::new(VecModel::from(flat_sessions))));
-        ui.set_ai_groups(ModelRc::from(Rc::new(VecModel::from(groups_ui))));
+        ui.set_ai_groups(ModelRc::from(Rc::new(VecModel::from(groups_ui.clone()))));
         ui.set_ai_group_pairs(ModelRc::from(Rc::new(VecModel::from(pairs_ui))));
+
+        // Update compact notch active AI indicator + usage
+        let active_compact_grp = active_compact_pid
+            .as_deref()
+            .and_then(|active_pid| {
+                groups_ui.iter().find(|g| g.provider_id.as_str() == active_pid)
+            })
+            .cloned();
+        if let Some(active_grp) = active_compact_grp {
+            ui.set_compact_ai_active(true);
+            ui.set_compact_ai_group(active_grp);
+        } else {
+            ui.set_compact_ai_active(false);
+            ui.set_compact_ai_group(NotchAiGroupUi::default());
+            if ctrl.compact_ai_usage_open {
+                ctrl.compact_ai_usage_open = false;
+                ui.set_compact_ai_usage_open(false);
+            }
+        }
+        if compact_mode {
+            let desired_w = ctrl.compact_pill_width_with_context(track.has_media, ui.get_compact_ai_active()) as f32;
+            if (ui.get_pill_w() - desired_w).abs() > 0.5 {
+                ui.set_pill_w(desired_w);
+            }
+        }
+    }
+
+    // 9b. Pending interactive AI prompts & questions (multi-tab reply UI in Notch AI page)
+    let pending_prompts = ai_monitor::get_pending_prompts();
+    let prompt_sig: String = pending_prompts
+        .iter()
+        .map(|p| format!("{}:{}:{:?}:{};", p.id, p.title, p.options, p.prompt_text.len()))
+        .collect();
+    if prompt_sig != rcache.last_ai_prompt_sig {
+        let had_prompts = !rcache.last_ai_prompt_sig.is_empty();
+        rcache.last_ai_prompt_sig = prompt_sig;
+        let ui_prompts: Vec<NotchAiPromptUi> = pending_prompts
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let single_p = ai_monitor::sanitize_single_line(&p.prompt_text);
+                let short_label: String = if single_p.chars().count() > 18 {
+                    let prefix: String = single_p.chars().take(17).collect();
+                    format!("{}…", prefix.trim_end())
+                } else if single_p.is_empty() {
+                    format!("Prompt {}", idx + 1)
+                } else {
+                    single_p
+                };
+                NotchAiPromptUi {
+                    id: p.id.clone().into(),
+                    session_id: p.session_id.clone().into(),
+                    provider_id: p.provider_id.clone().into(),
+                    provider_name: p.provider_name.clone().into(),
+                    project_name: p.project_name.clone().into(),
+                    kind: p.kind.clone().into(),
+                    title: p.title.clone().into(),
+                    prompt_text: p.prompt_text.clone().into(),
+                    opt1: p.options.first().cloned().unwrap_or_default().into(),
+                    opt2: p.options.get(1).cloned().unwrap_or_default().into(),
+                    opt3: p.options.get(2).cloned().unwrap_or_default().into(),
+                    is_test: p.is_test,
+                    tab_label: short_label.into(),
+                }
+            })
+            .collect();
+        let len = ui_prompts.len() as i32;
+        ui.set_ai_prompts(ModelRc::from(Rc::new(VecModel::from(ui_prompts))));
+        if len == 0 {
+            ui.set_ai_prompt_active_index(0);
+            ui.set_ai_prompt_reply_draft("".into());
+            notch_window::set_keyboard_focus_enabled(false);
+            if ui.get_ai_subtab() == 1 {
+                ui.set_ai_subtab(0);
+            }
+        } else {
+            if !had_prompts {
+                ui.set_ai_subtab(1);
+            }
+            let cur = ui.get_ai_prompt_active_index();
+            if cur >= len || cur < 0 {
+                ui.set_ai_prompt_active_index(0);
+            }
+        }
     }
 
     // 10. Music Activity, Volume & Lyrics (reuses `music` + `notch_lyrics`)
@@ -5849,7 +6563,7 @@ fn sync_notch_ui(
         .last_vol_check
         .map(|t| t.elapsed() >= Duration::from_millis(1500))
         .unwrap_or(true);
-    if (force || vol_due) && (track.has_media || expanded) {
+    if vol_due && (track.has_media || expanded) {
         rcache.last_vol_check = Some(Instant::now());
         let (vol, muted) = music::get_app_volume(&track.raw_app_id, &track.source_app);
         ui.set_music_volume(vol);
@@ -6070,21 +6784,45 @@ fn sync_notch_ui(
         update_mini_lyric("", "");
     }
 
-    // 11. Screenshot Activity & Stacked History Gallery
+    // 11. Library File Shelf & Screenshot Activity
+    let ocr_dirty = notch_ocr::take_dirty();
+    let (ocr_busy, ocr_status) = notch_ocr::ui_snapshot();
+    if force
+        || ocr_dirty
+        || ocr_busy != rcache.last_ocr_busy
+        || ocr_status != rcache.last_ocr_status
+    {
+        rcache.last_ocr_busy = ocr_busy;
+        rcache.last_ocr_status = ocr_status.clone();
+        if ui.get_ocr_busy() != ocr_busy {
+            ui.set_ocr_busy(ocr_busy);
+        }
+        if ui.get_ocr_status().as_str() != ocr_status {
+            ui.set_ocr_status(ocr_status.into());
+        }
+    }
     let shot_capturing = notch_screenshot::is_capturing();
     if shot_capturing != rcache.last_shot_capturing {
         rcache.last_shot_capturing = shot_capturing;
         ui.set_shot_capturing(shot_capturing);
     }
     let shot_dirty = notch_screenshot::take_dirty();
-    let hist_seq = notch_screenshot::history_seq();
-    if force || shot_dirty || hist_seq != rcache.last_shot_history_seq {
-        rcache.last_shot_history_seq = hist_seq;
-        let cards = notch_screenshot::history_cards();
+    let shelf_seq = notch_shelf::seq();
+    if force || shot_dirty || shelf_seq != rcache.last_shelf_seq {
+        rcache.last_shelf_seq = shelf_seq;
+        let all_items = notch_shelf::items();
+        let total = all_items.len();
+        let cards = notch_shelf::cards(6);
         rcache.cached_shot_count = cards.len();
+        if ui.get_shelf_has_items() != (total > 0) {
+            ui.set_shelf_has_items(total > 0);
+        }
+        if ui.get_shelf_count() != total as i32 {
+            ui.set_shelf_count(total as i32);
+        }
 
-        // Subtle staggered vertical offsets & slight left tilt for natural messy photo-stack feel
-        const Y_OFFSETS: [f32; 6] = [10.0, 17.0, 6.0, 15.0, 8.0, 16.0];
+        // Subtle staggered vertical offsets & slight left tilt for natural Polaroid-stack feel
+        const Y_OFFSETS: [f32; 6] = [4.0, 10.0, 2.0, 9.0, 3.0, 10.0];
         const LEFT_ANGLES: [f32; 6] = [-5.5, -2.2, -7.0, -3.2, -6.2, -1.8];
         let ui_cards: Vec<NotchShotCardUi> = cards
             .into_iter()
@@ -6103,9 +6841,11 @@ fn sync_notch_ui(
                 };
                 NotchShotCardUi {
                     id: c.id.into(),
+                    name: c.name.into(),
+                    kind: c.kind.into(),
                     thumb: thumb_img,
                     has_thumb,
-                    base_x: 24.0 + (i as f32) * 58.0,
+                    base_x: 10.0 + (i as f32) * 72.0,
                     y_offset: Y_OFFSETS[i % Y_OFFSETS.len()],
                     angle_deg: LEFT_ANGLES[i % LEFT_ANGLES.len()],
                 }
@@ -6113,12 +6853,13 @@ fn sync_notch_ui(
             .collect();
         ui.set_shot_history(ModelRc::from(Rc::new(VecModel::from(ui_cards))));
 
-        // Re-check bounds if screenshot stack transitioned empty <-> populated
+        // Re-check bounds if Library transitioned empty <-> populated
         let updated_size = ctrl.desired_logical_size_with_media(
             visual_mode,
             rcache.cached_shot_count > 0,
             track.has_media,
             drag_trash_visible,
+            compact_ai_badge_visible,
         );
         if updated_size != rcache.last_logical_size {
             rcache.last_logical_size = updated_size;
@@ -6210,6 +6951,81 @@ fn sync_notch_ui(
         let ka = notch_system::is_keep_awake();
         if ui.get_sys_keep_awake() != ka {
             ui.set_sys_keep_awake(ka);
+        }
+
+        // Live CPU / RAM / GPU / VRAM tiles from the native System Monitor
+        let metrics = sysmon::get_system_metrics(1);
+        let perf_sig = format!(
+            "{:.1}|{:.1}|{:.2}/{:.2}|{:?}|{:?}/{:?}|{}",
+            metrics.cpu_percent,
+            metrics.ram_percent,
+            metrics.ram_used_gb,
+            metrics.ram_total_gb,
+            metrics.gpu_percent,
+            metrics.vram_used_gb,
+            metrics.vram_total_gb,
+            metrics.gpu_name
+        );
+        if force || perf_sig != rcache.last_perf_sig {
+            rcache.last_perf_sig = perf_sig;
+            let cpu_pct = metrics.cpu_percent.clamp(0.0, 100.0);
+            let ram_pct = metrics.ram_percent.clamp(0.0, 100.0);
+            let gpu_name_short: String = metrics.gpu_name.chars().take(22).collect();
+            let gpu_tile = match metrics.gpu_percent {
+                Some(p) => NotchPerfTileUi {
+                    label: "GPU".into(),
+                    value: format!("{}%", p.round() as i32).into(),
+                    detail: if gpu_name_short.is_empty() {
+                        "GPU load".into()
+                    } else {
+                        gpu_name_short.clone().into()
+                    },
+                    pct: p.clamp(0.0, 100.0),
+                    has_pct: true,
+                },
+                None => NotchPerfTileUi {
+                    label: "GPU".into(),
+                    value: "--".into(),
+                    detail: "Unavailable".into(),
+                    pct: 0.0,
+                    has_pct: false,
+                },
+            };
+            let vram_tile = match (metrics.vram_used_gb, metrics.vram_total_gb) {
+                (Some(used), Some(total)) if total > 0.0 => NotchPerfTileUi {
+                    label: "VRAM".into(),
+                    value: format!("{}%", ((used / total) * 100.0).round() as i32).into(),
+                    detail: format!("{used:.1}/{total:.1} GB").into(),
+                    pct: ((used / total) * 100.0).clamp(0.0, 100.0),
+                    has_pct: true,
+                },
+                _ => NotchPerfTileUi {
+                    label: "VRAM".into(),
+                    value: "--".into(),
+                    detail: "Unavailable".into(),
+                    pct: 0.0,
+                    has_pct: false,
+                },
+            };
+            let tiles = vec![
+                NotchPerfTileUi {
+                    label: "CPU".into(),
+                    value: format!("{}%", cpu_pct.round() as i32).into(),
+                    detail: "Processor load".into(),
+                    pct: cpu_pct,
+                    has_pct: true,
+                },
+                NotchPerfTileUi {
+                    label: "RAM".into(),
+                    value: format!("{}%", ram_pct.round() as i32).into(),
+                    detail: format!("{:.1}/{:.1} GB", metrics.ram_used_gb, metrics.ram_total_gb).into(),
+                    pct: ram_pct,
+                    has_pct: true,
+                },
+                gpu_tile,
+                vram_tile,
+            ];
+            ui.set_sys_perf_tiles(ModelRc::from(Rc::new(VecModel::from(tiles))));
         }
 
         let cur_seq = notch_system::snapshot_seq();

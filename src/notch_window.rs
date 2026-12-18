@@ -25,18 +25,21 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     SHQueryUserNotificationState, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_NONE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_MOUSEACTIVATE, WM_POWERBROADCAST, WM_TIMECHANGE, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    GetWindowRect, HWND_TOPMOST, IsWindow, IsWindowVisible, MA_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WDA_NONE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_MOUSEACTIVATE, WM_POWERBROADCAST,
+    WM_TIMECHANGE, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -51,6 +54,80 @@ static ACTIVE_INCLUDE_WINGS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_FULL_HEIGHT: AtomicBool = AtomicBool::new(false);
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 static SYSTEM_CLOCK_OR_POWER_DIRTY: AtomicBool = AtomicBool::new(false);
+static ALLOW_KEYBOARD_FOCUS: AtomicBool = AtomicBool::new(false);
+static HOTKEY_REQUESTED: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_NAV_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PREV_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
+
+/// Global hotkey id and chord (Ctrl+Alt+N) to summon and focus the notch.
+const NOTCH_HOTKEY_ID: i32 = 0x4F52;
+const NOTCH_HOTKEY_VK: u32 = 0x4E; // 'N'
+
+/// Returns true once if the global summon hotkey was pressed.
+pub fn take_hotkey_request() -> bool {
+    HOTKEY_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+/// True while keyboard-navigation shortcuts (1-7, Esc) are active.
+pub fn is_keyboard_nav_active() -> bool {
+    KEYBOARD_NAV_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Enters keyboard-navigation mode and gives the notch OS keyboard focus.
+pub fn begin_keyboard_nav() {
+    KEYBOARD_NAV_ACTIVE.store(true, Ordering::SeqCst);
+    set_keyboard_focus_enabled(true);
+}
+
+/// Leaves keyboard-navigation mode while keeping any focus state unchanged.
+pub fn clear_keyboard_nav() {
+    KEYBOARD_NAV_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+/// Temporarily allows or prevents keyboard activation of the Dynamic Notch HWND
+/// so typing a reply in the AI Prompt input works while normal Notch clicks remain
+/// strictly non-activating (`WS_EX_NOACTIVATE`).
+pub fn set_keyboard_focus_enabled(enabled: bool) {
+    if !enabled {
+        KEYBOARD_NAV_ACTIVE.store(false, Ordering::SeqCst);
+    }
+    let prev = ALLOW_KEYBOARD_FOCUS.swap(enabled, Ordering::SeqCst);
+    let Some(hwnd) = notch_hwnd() else { return };
+    if prev == enabled {
+        if enabled {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next_ex = if enabled {
+            ex & !(WS_EX_NOACTIVATE.0 as isize)
+        } else {
+            ex | (WS_EX_NOACTIVATE.0 as isize)
+        };
+        if next_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+        }
+        if enabled {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && fg != hwnd {
+                PREV_FOREGROUND.store(fg.0 as usize, Ordering::Release);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        } else {
+            let prev_raw = PREV_FOREGROUND.swap(0, Ordering::AcqRel);
+            if prev_raw != 0 {
+                let prev_hwnd = HWND(prev_raw as *mut _);
+                if IsWindow(Some(prev_hwnd)).as_bool() {
+                    let _ = SetForegroundWindow(prev_hwnd);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct RegionState {
@@ -212,6 +289,15 @@ pub fn attach(hwnd: HWND, initial_w: i32, initial_h: i32) {
         }
         // Listen for Windows clipboard image captures (e.g. Win+Shift+S / PrtScn) event-driven
         let _ = AddClipboardFormatListener(hwnd);
+        // Global hotkey (Ctrl+Alt+N) to summon and keyboard-focus the notch
+        if let Err(e) = RegisterHotKey(
+            Some(hwnd),
+            NOTCH_HOTKEY_ID,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            NOTCH_HOTKEY_VK,
+        ) {
+            log!("notch: RegisterHotKey(Ctrl+Alt+N) failed: {e}");
+        }
         // Register native OLE Drop Target so dragging any item onto the notch reveals Trash
         crate::notch_dnd::register_notch_drop_target(hwnd);
     }
@@ -281,6 +367,15 @@ pub fn apply_bounds(logical_w: i32, logical_h: i32, show: bool) {
         st.pending_shrink = None;
     }
     sync_click_through();
+}
+
+/// Returns the active interactive pill logical `(width, height)` currently
+/// reported by the UI thread. Used by OLE drop-target zone hit testing.
+pub fn active_pill_size() -> (i32, i32) {
+    (
+        ACTIVE_PILL_W.load(Ordering::Relaxed),
+        ACTIVE_PILL_H.load(Ordering::Relaxed),
+    )
 }
 
 /// Updates the active interactive pill bounds used for `SetWindowRgn` hit-test clipping.
@@ -517,7 +612,14 @@ unsafe extern "system" fn notch_subclass_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            WM_HOTKEY if wparam.0 as i32 == NOTCH_HOTKEY_ID => {
+                HOTKEY_REQUESTED.store(true, Ordering::Release);
+                return LRESULT(0);
+            }
             WM_MOUSEACTIVATE => {
+                if ALLOW_KEYBOARD_FOCUS.load(Ordering::Relaxed) {
+                    return LRESULT(1); // MA_ACTIVATE
+                }
                 // Never steal keyboard focus from the user's active application
                 // when clicking or interacting with the Dynamic Notch.
                 return LRESULT(MA_NOACTIVATE as isize);
@@ -535,7 +637,8 @@ unsafe extern "system" fn notch_subclass_proc(
                 crate::notch_system::request_refresh(true, true, false);
             }
             0x031D => {
-                // WM_CLIPBOARDUPDATE: event-driven detection for Win+Shift+S / clipboard screenshots
+                // WM_CLIPBOARDUPDATE: clipboard text history + Win+Shift+S screenshot detection
+                crate::notch_clipboard::on_clipboard_update();
                 crate::notch_screenshot::on_clipboard_update();
             }
             _ => {}

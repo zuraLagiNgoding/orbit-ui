@@ -28,6 +28,7 @@ export struct NotchAiGroupUi {
     provider_name: string,
     has_usage: bool,
     usage_text: string,
+    usage_num: string,
     usage_detail: string,
     usage_window: string,
     usage_reset: string,
@@ -48,6 +49,22 @@ export struct NotchAiGroupPairUi {
     left: NotchAiGroupUi,
     has_right: bool,
     right: NotchAiGroupUi,
+}
+
+export struct NotchAiPromptUi {
+    id: string,
+    session_id: string,
+    provider_id: string,
+    provider_name: string,
+    project_name: string,
+    kind: string,
+    title: string,
+    prompt_text: string,
+    opt1: string,
+    opt2: string,
+    opt3: string,
+    is_test: bool,
+    tab_label: string,
 }
 
 // Blue circular progress ring (38x38) with centered number for AI Limits dropdown
@@ -191,6 +208,32 @@ component NotchCircularRing inherits Rectangle {
     }
 }
 
+component NotchAiProviderIcon inherits Image {
+    in property <string> provider-id: "";
+    in property <bool> error-tint: false;
+
+    source: root.provider-id == "claude_code"
+        ? @image-url("../assets/icons/ai-claude.svg")
+        : (root.provider-id == "codex"
+            ? @image-url("../assets/icons/ai-codex.svg")
+            : (root.provider-id == "agy"
+                ? @image-url("../assets/icons/ai-agy.svg")
+                : (root.provider-id == "gemini"
+                    ? @image-url("../assets/icons/ai-gemini.svg")
+                    : (root.provider-id == "aider"
+                        ? @image-url("../assets/icons/ai-aider.svg")
+                        : (root.provider-id == "hermes"
+                            ? @image-url("../assets/icons/ai-hermes.svg")
+                            : @image-url("../assets/icons/bot.svg"))))));
+    colorize: root.error-tint
+        ? #f08080
+        : (root.provider-id == "claude_code"
+            ? #d97757
+            : (root.provider-id == "agy" || root.provider-id == "gemini"
+                ? #38bdf8
+                : (root.provider-id == "aider" ? #6ee7b7 : #e4e6ec)));
+}
+
 export struct NotchLyricLineUi {
     text: string,
     is_active: bool,
@@ -198,11 +241,42 @@ export struct NotchLyricLineUi {
 
 export struct NotchShotCardUi {
     id: string,
+    name: string,
+    kind: string, // "image" | "file" | "folder"
     thumb: image,
     has_thumb: bool,
     base_x: length,
     y_offset: length,
     angle_deg: float,
+}
+
+export struct NotchClipboardItemUi {
+    id: string,
+    preview: string,
+    meta: string,
+}
+
+export struct NotchPerfTileUi {
+    label: string,
+    value: string,
+    detail: string,
+    pct: float,
+    has_pct: bool,
+}
+
+export struct NotchTimerUi {
+    id: string,
+    label: string,
+    remaining_text: string,
+    running: bool,
+    finished: bool,
+    paused: bool,
+    progress: float,
+}
+
+export struct NotchWorldClockUi {
+    label: string,
+    time_text: string,
 }
 
 export struct NotchPeripheralUi {
@@ -400,11 +474,72 @@ component NotchPageHeader inherits HorizontalLayout {
     }
 }
 
+// Compact system performance tile (used in the 2x2 CPU/RAM/GPU/VRAM grid)
+component NotchPerfTile inherits Rectangle {
+    in property <NotchPerfTileUi> tile;
+
+    height: 56px;
+    clip: true;
+    border-radius: 12px;
+    background: #121318;
+    border-width: 1px;
+    border-color: #1d1f28;
+
+    Text {
+        x: 8px;
+        y: 6px;
+        text: tile.label;
+        font-size: 9px;
+        font-weight: 600;
+        color: #7a7f8d;
+    }
+    Text {
+        x: parent.width - self.width - 8px;
+        y: 3px;
+        text: tile.value;
+        font-size: 13px;
+        font-weight: 700;
+        color: #ffffff;
+    }
+
+    Rectangle {
+        x: 8px;
+        y: 26px;
+        width: parent.width - 16px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: #222531;
+
+        if tile.has_pct : Rectangle {
+            x: 0px;
+            width: Math.clamp(tile.pct / 100.0, 0.0, 1.0) * parent.width;
+            height: 100%;
+            border-radius: 1.5px;
+            background: tile.label == "CPU"
+                ? #60a5fa
+                : (tile.label == "RAM"
+                    ? #a78bfa
+                    : (tile.label == "GPU" ? #34d399 : #f59e0b));
+            animate width { duration: 160ms; easing: ease-out; }
+        }
+    }
+
+    Text {
+        x: 8px;
+        y: 33px;
+        width: parent.width - 16px;
+        text: tile.detail;
+        font-size: 8.5px;
+        color: #6b707d;
+        overflow: elide;
+    }
+}
+
 // Reusable AI Provider Group Column (used in 2-column AI Monitor grid)
 component NotchAiGroupColumn inherits VerticalLayout {
     in property <NotchAiGroupUi> grp;
     in property <string> expanded-provider: "";
-    callback usage-clicked(NotchAiGroupUi);
+    callback usage-clicked(NotchAiGroupUi, length, length, length);
     callback open-session(string);
     callback dismiss-session(string);
 
@@ -421,24 +556,11 @@ component NotchAiGroupColumn inherits VerticalLayout {
             alignment: start;
             horizontal-stretch: 1;
 
-            Image {
-                source: root.grp.provider_id == "claude_code"
-                    ? @image-url("../assets/icons/ai-claude.svg")
-                    : (root.grp.provider_id == "codex"
-                        ? @image-url("../assets/icons/ai-codex.svg")
-                        : (root.grp.provider_id == "gemini"
-                            ? @image-url("../assets/icons/ai-gemini.svg")
-                            : (root.grp.provider_id == "aider"
-                                ? @image-url("../assets/icons/ai-aider.svg")
-                                : @image-url("../assets/icons/bot.svg"))));
+            NotchAiProviderIcon {
+                provider-id: root.grp.provider_id;
                 width: 13px;
                 height: 13px;
                 y: (parent.height - self.height) / 2;
-                colorize: root.grp.provider_id == "claude_code"
-                    ? #d97757
-                    : (root.grp.provider_id == "gemini"
-                        ? #60a5fa
-                        : (root.grp.provider_id == "aider" ? #6ee7b7 : #e4e6ec));
             }
 
             Text {
@@ -453,10 +575,10 @@ component NotchAiGroupColumn inherits VerticalLayout {
             }
         }
 
-        if root.grp.has_usage : Rectangle {
+        if root.grp.has_usage : usage-btn := Rectangle {
             height: 22px;
             border-radius: 11px;
-            background: usage-ta.has-hover || root.expanded-provider == root.grp.provider_name
+            background: usage-ta.has-hover || root.expanded-provider == root.grp.provider_id
                 ? #1d1f28
                 : transparent;
             animate background { duration: 100ms; }
@@ -487,7 +609,14 @@ component NotchAiGroupColumn inherits VerticalLayout {
 
             usage-ta := TouchArea {
                 mouse-cursor: pointer;
-                clicked => { root.usage-clicked(root.grp); }
+                clicked => {
+                    root.usage-clicked(
+                        root.grp,
+                        usage-btn.absolute-position.x + usage-btn.width,
+                        usage-btn.absolute-position.y,
+                        usage-btn.absolute-position.y + usage-btn.height
+                    );
+                }
             }
         }
     }
@@ -620,6 +749,35 @@ export component NotchWindow inherits Window {
     no-frame: true;
     background: transparent;
 
+    // Keyboard navigation: digits 1-7 switch tabs, Esc collapses the notch.
+    forward-focus: key-handler;
+    in property <bool> keyboard-nav-enabled: false;
+    key-handler := FocusScope {
+        key-pressed(event) => {
+            if (root.keyboard-nav-enabled) {
+                if (event.text == "1") { root.select-tab("home"); return accept; }
+                if (event.text == "2") { root.select-tab("screenshot"); return accept; }
+                if (event.text == "3") { root.select-tab("music"); return accept; }
+                if (event.text == "4") { root.select-tab("ai"); return accept; }
+                if (event.text == "5") { root.select-tab("quick"); return accept; }
+                if (event.text == "6") { root.select-tab("system"); return accept; }
+                if (event.text == "7") { root.select-tab("clipboard"); return accept; }
+                if (event.text == Key.Escape) {
+                    root.collapse-clicked();
+                    return accept;
+                }
+            }
+            reject
+        }
+    }
+    changed keyboard-nav-enabled => {
+        if (self.keyboard-nav-enabled) {
+            key-handler.focus();
+        } else {
+            key-handler.clear-focus();
+        }
+    }
+
     // Layout & interaction state
     in property <bool> hidden: false;
     in property <bool> expanded: false;
@@ -632,26 +790,70 @@ export component NotchWindow inherits Window {
     in property <bool> compact-hovered: false;
     in property <bool> compact-vol-open: false;
     in property <bool> compact-shot-menu-open: false;
+    in property <bool> compact-ai-active: false;
+    in property <NotchAiGroupUi> compact-ai-group;
+    in property <bool> compact-ai-usage-open: false;
     in property <bool> track-toast-active: false;
     in property <bool> startup-entered: false;
     in property <bool> greeting-active: false;
     in property <bool> greeting-visible: false;
     in property <string> greeting-title: "Good Morning";
+    in property <bool> hud-active: false;
+    in property <string> hud-kind: "volume"; // "volume" | "brightness"
+    in property <int> hud-percent: 0;
+    in property <bool> hud-muted: false;
     in property <bool> drag-trash-visible: false;
     in property <bool> drag-over-trash: false;
+    in property <bool> drag-over-shelf: false;
+    in property <bool> image-drag-active: false;
+    in property <bool> drag-over-ocr: false;
+    in property <bool> shelf-has-items: false;
+    in property <int> shelf-count: 0;
+    in-out property <string> clipboard-query: "";
+    in property <[NotchClipboardItemUi]> clipboard-items;
+    in property <int> clipboard-total: 0;
+    in property <[NotchPerfTileUi]> sys-perf-tiles;
     in-out property <string> expanded-ai-usage-provider: "";
-    property <bool> popup-ai-has-5h: false;
-    property <float> popup-ai-5h-pct: 0.0;
-    property <string> popup-ai-5h-num: "0";
-    property <string> popup-ai-5h-reset: "";
-    property <bool> popup-ai-has-7d: false;
-    property <float> popup-ai-7d-pct: 0.0;
-    property <string> popup-ai-7d-num: "0";
-    property <string> popup-ai-7d-reset: "";
-    property <float> popup-ai-pct: 0.0;
-    property <string> popup-ai-text: "";
-    property <string> popup-ai-window: "";
-    property <string> popup-ai-reset: "";
+    in-out property <bool> popup-ai-has-5h: false;
+    in-out property <float> popup-ai-5h-pct: 0.0;
+    in-out property <string> popup-ai-5h-num: "0";
+    in-out property <string> popup-ai-5h-reset: "";
+    in-out property <bool> popup-ai-has-7d: false;
+    in-out property <float> popup-ai-7d-pct: 0.0;
+    in-out property <string> popup-ai-7d-num: "0";
+    in-out property <string> popup-ai-7d-reset: "";
+    in-out property <float> popup-ai-pct: 0.0;
+    in-out property <string> popup-ai-text: "";
+    in-out property <string> popup-ai-num: "0";
+    in-out property <string> popup-ai-window: "";
+    in-out property <string> popup-ai-reset: "";
+    property <length> popup-ai-anchor-right: 0px;
+    property <length> popup-ai-anchor-top: 0px;
+    property <length> popup-ai-anchor-bottom: 0px;
+
+    function toggle-ai-usage-popup(g: NotchAiGroupUi, anchor-right: length, anchor-top: length, anchor-bottom: length) {
+        if root.expanded-ai-usage-provider == g.provider_id {
+            root.expanded-ai-usage-provider = "";
+        } else {
+            root.popup-ai-pct = g.usage_pct;
+            root.popup-ai-text = g.usage_text;
+            root.popup-ai-num = g.usage_num != "" ? g.usage_num : "0";
+            root.popup-ai-window = g.usage_window;
+            root.popup-ai-reset = g.usage_reset;
+            root.popup-ai-has-5h = g.has_5h;
+            root.popup-ai-5h-pct = g.usage_5h_pct;
+            root.popup-ai-5h-num = g.usage_5h_num;
+            root.popup-ai-5h-reset = g.usage_5h_reset;
+            root.popup-ai-has-7d = g.has_7d;
+            root.popup-ai-7d-pct = g.usage_7d_pct;
+            root.popup-ai-7d-num = g.usage_7d_num;
+            root.popup-ai-7d-reset = g.usage_7d_reset;
+            root.popup-ai-anchor-right = anchor-right;
+            root.popup-ai-anchor-top = anchor-top;
+            root.popup-ai-anchor-bottom = anchor-bottom;
+            root.expanded-ai-usage-provider = g.provider_id;
+        }
+    }
 
     // Drag-to-monitor screenshot button state
     property <bool> shot-btn-dragging: false;
@@ -693,10 +895,16 @@ export component NotchWindow inherits Window {
     in property <bool> timer-finished: false;
     in property <string> timer-remaining-text: "00:00";
     in property <float> timer-progress: 0.0;
+    in property <[NotchTimerUi]> timer-items;
+    in property <bool> stopwatch-running: false;
+    in property <string> stopwatch-text: "00:00.00";
     in-out property <int> timer-draft-mins: 15;
 
     // Quick Info: Alarms
     in property <[NotchAlarmUi]> alarms;
+    in property <[NotchWorldClockUi]> world-clocks;
+    in property <bool> has-weather: false;
+    in property <string> weather-text: "";
     in-out property <int> alarm-draft-hour: 7;
     in-out property <int> alarm-draft-min: 0;
     in-out property <int> alarm-draft-repeat-mode: 0; // 0=Once, 1=Daily, 2=Weekdays
@@ -705,6 +913,15 @@ export component NotchWindow inherits Window {
     in property <[NotchAiSessionUi]> ai-sessions;
     in property <[NotchAiGroupUi]> ai-groups;
     in property <[NotchAiGroupPairUi]> ai-group-pairs;
+    in property <[NotchAiPromptUi]> ai-prompts;
+    in-out property <int> ai-prompt-active-index: 0;
+    in-out property <string> ai-prompt-reply-draft: "";
+    in-out property <int> ai-subtab: 0; // 0 = Sessions, 1 = Prompts
+    in property <bool> ai-toast-active: false;
+    in property <string> ai-toast-kind: "";
+    in property <string> ai-toast-provider-id: "";
+    in property <string> ai-toast-title: "";
+    in property <string> ai-toast-message: "";
     in property <int> ai-active-count: 0;
     in property <int> ai-attention-count: 0;
     in property <bool> ai-has-usage: false;
@@ -758,6 +975,8 @@ export component NotchWindow inherits Window {
     in property <bool> shot-has-result: false;
     in property <bool> shot-success: false;
     in property <string> shot-status: "";
+    in property <bool> ocr-busy: false;
+    in property <string> ocr-status: "";
     in property <bool> shot-has-preview: false;
     in property <image> shot-preview;
     in property <[NotchShotCardUi]> shot-history;
@@ -774,11 +993,15 @@ export component NotchWindow inherits Window {
     // Quick Info callbacks
     callback timer-start(int);
     callback timer-pause-resume();
-    callback timer-reset();
-    callback timer-cancel();
+    callback timer-pause-resume-id(string);
+    callback timer-reset-id(string);
+    callback timer-cancel-id(string);
+    callback stopwatch-toggle();
+    callback stopwatch-reset();
     callback alarm-add(int, int, int);
     callback alarm-toggle(string);
     callback alarm-delete(string);
+    callback reminder-add(int);
     callback ringing-stop();
     callback ringing-snooze();
 
@@ -786,6 +1009,12 @@ export component NotchWindow inherits Window {
     callback ai-open-session(string);
     callback ai-dismiss-session(string);
     callback ai-acknowledge-attention();
+    callback ai-respond-prompt(string, string);
+    callback ai-dismiss-prompt(string);
+    callback ai-clear-prompts();
+    callback ai-prompt-input-focus(bool);
+    callback ai-toast-clicked();
+    callback ai-toast-dismiss();
 
     // Music callbacks
     callback music-play-pause();
@@ -799,6 +1028,8 @@ export component NotchWindow inherits Window {
     callback music-mute-toggle();
     callback compact-vol-toggle();
     callback compact-vol-close();
+    callback compact-ai-usage-toggle();
+    callback compact-ai-usage-close();
 
     // System callbacks (Multi-Device Audio, Per-App Mixer, Peripherals & Display)
     callback sys-audio-set-volume(string, float);
@@ -816,6 +1047,14 @@ export component NotchWindow inherits Window {
     callback screenshot-capture-at-cursor();
     callback compact-shot-menu-toggle();
     callback trash-clicked();
+    callback shelf-item-drag(string);
+    callback shelf-item-open(string);
+    callback shelf-item-remove(string);
+    callback clipboard-query-changed(string);
+    callback clipboard-item-paste(string);
+    callback clipboard-item-copy(string);
+    callback clipboard-item-remove(string);
+    callback clipboard-clear();
     callback library-item-drag(string);
     callback library-item-copy(string);
     callback screenshot-copy();
@@ -896,6 +1135,9 @@ export component NotchWindow inherits Window {
         pointer-event(ev) => {
             if ev.kind == PointerEventKind.down && root.compact-vol-open {
                 root.compact-vol-close();
+            }
+            if ev.kind == PointerEventKind.down && root.compact-ai-usage-open {
+                root.compact-ai-usage-close();
             }
             if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
                 if root.swipe-dragging {
@@ -1061,6 +1303,69 @@ export component NotchWindow inherits Window {
         }
     }
 
+    // Outside bottom-left Active AI badge (emerges from behind pill bottom-left when hovered)
+    if !root.hidden && !root.expanded && root.compact-ai-active && !root.ringing-active : Rectangle {
+        x: pill.x;
+        y: pill.y + pill.height;
+        width: 0px;
+        height: 0px;
+
+        ai-bottom-badge := Rectangle {
+            property <bool> shown: root.startup-entered && (root.compact-hovered || root.compact-ai-usage-open);
+            x: 0px;
+            y: self.shown ? 6px : -8px;
+            width: Math.max(28px, ai-badge-row.preferred-width);
+            height: 28px;
+            border-radius: 14px;
+            opacity: self.shown ? 1.0 : 0.0;
+            background: (cai-ta.has-hover || root.compact-ai-usage-open) ? #1c1e26 : #060608;
+            border-width: 1px;
+            border-color: #262832;
+
+            animate y { duration: 220ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
+            animate opacity { duration: 160ms; easing: ease-out; }
+            animate background { duration: 110ms; }
+
+            ai-badge-row := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: root.compact-ai-group.has_pct ? 5px : 8px;
+                spacing: 5px;
+                alignment: center;
+
+                NotchAiProviderIcon {
+                    provider-id: root.compact-ai-group.provider_id;
+                    width: 13px;
+                    height: 13px;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                if root.compact-ai-group.has_usage && root.compact-ai-group.usage_text != "" : Text {
+                    text: root.compact-ai-group.usage_text;
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: #d4d7df;
+                    vertical-alignment: center;
+                }
+
+                if root.compact-ai-group.has_usage && root.compact-ai-group.has_pct : NotchCircularRing {
+                    percent: root.compact-ai-group.usage_pct;
+                    ring-color: root.compact-ai-group.usage_pct >= 85.0
+                        ? #e06c6c
+                        : (root.compact-ai-group.usage_pct >= 65.0 ? #f59e0b : #38bdf8);
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            cai-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: ai-bottom-badge.shown && root.compact-ai-group.has_usage;
+                mouse-cursor: root.compact-ai-group.has_usage ? pointer : default;
+                clicked => { root.compact-ai-usage-toggle(); }
+            }
+        }
+    }
+
     // Main pure-black solid pill surface — genuinely grows & shrinks physically!
     pill := Rectangle {
         x: (parent.width - self.width) / 2;
@@ -1075,9 +1380,11 @@ export component NotchWindow inherits Window {
         border-radius: root.expanded ? 26px : 17px;
         background: #060608;
         border-width: 1px;
-        border-color: root.ringing-active
-            ? #7f2f2f
-            : (root.ai-attention-count > 0 ? #7a5c24 : #22242c);
+        border-color: root.drag-over-shelf && root.drag-trash-visible
+            ? #4f8cff
+            : (root.ringing-active
+                ? #7f2f2f
+                : (root.ai-attention-count > 0 ? #7a5c24 : #22242c));
         clip: true;
 
         animate width { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
@@ -1093,10 +1400,10 @@ export component NotchWindow inherits Window {
         // Supports: Swipe Up -> Hide, Swipe Down -> Expand
         // ============================================================
         if !root.expanded && !root.hidden : Rectangle {
-            width: (root.track-toast-active || root.greeting-active) ? 348px : 332px;
+            width: root.pill-w;
             height: parent.height;
             x: (parent.width - self.width) / 2;
-            opacity: pill.width < 400px ? 1.0 : 0.0;
+            opacity: pill.width < 430px ? 1.0 : 0.0;
             animate opacity { duration: 110ms; }
 
             compact-ta := TouchArea {
@@ -1117,6 +1424,9 @@ export component NotchWindow inherits Window {
                     if ev.kind == PointerEventKind.down && root.compact-vol-open {
                         root.compact-vol-close();
                     }
+                    if ev.kind == PointerEventKind.down && root.compact-ai-usage-open {
+                        root.compact-ai-usage-close();
+                    }
                     if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
                         let dx = self.mouse-x - self.pressed-x;
                         let dy = self.mouse-y - self.pressed-y;
@@ -1132,10 +1442,101 @@ export component NotchWindow inherits Window {
                 }
             }
 
+            // SYSTEM HUD BANNER (Volume / Mute / Brightness changes)
+            hud-banner := Rectangle {
+                property <bool> show-hud: root.startup-entered && root.hud-active && !root.ringing-active;
+                property <float> level: root.hud-muted ? 0.0 : Math.clamp(root.hud-percent / 100.0, 0.0, 1.0);
+                x: 0px;
+                y: self.show-hud ? 0px : 5px;
+                width: parent.width;
+                height: 66px;
+                opacity: self.show-hud ? 1.0 : 0.0;
+                animate opacity { duration: 200ms; easing: ease-in-out; }
+                animate y { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        horizontal-stretch: 1;
+                        alignment: start;
+
+                        Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            border-radius: 10px;
+                            background: #14151a;
+                            border-width: 1px;
+                            border-color: #23252f;
+                            y: (parent.height - self.height) / 2;
+
+                            Image {
+                                source: root.hud-kind == "brightness"
+                                    ? @image-url("../assets/icons/sun.svg")
+                                    : (root.hud-muted ? @image-url("../assets/icons/volume-x.svg") : @image-url("../assets/icons/volume-2.svg"));
+                                width: 18px;
+                                height: 18px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                colorize: (root.hud-kind == "volume" && root.hud-muted) ? #e06c6c : #f4f4f6;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 5px;
+                            horizontal-stretch: 1;
+
+                            Text {
+                                text: root.hud-kind == "brightness" ? "Brightness" : "Volume";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: #ffffff;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                width: 100%;
+                                height: 4px;
+                                border-radius: 2px;
+                                background: #23252e;
+                                clip: true;
+
+                                Rectangle {
+                                    width: parent.width * hud-banner.level;
+                                    height: 100%;
+                                    border-radius: 2px;
+                                    background: (root.hud-kind == "volume" && root.hud-muted) ? #e06c6c : #ffffff;
+                                    animate width { duration: 90ms; easing: ease-out; }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: 48px;
+                        height: parent.height;
+                        text: (root.hud-kind == "volume" && root.hud-muted) ? "Muted" : (root.hud-percent + "%");
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: (root.hud-kind == "volume" && root.hud-muted) ? #e06c6c : #d4d7df;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
             // STARTUP GREETING BANNER ("Good Morning" / "Good Afternoon" / "Good Evening" / "Good Night")
             // Larger greeting text without "Orbit" label, animated left icon & text, smooth fade-out
             greeting-banner := Rectangle {
-                property <bool> show-greeting: root.startup-entered && root.greeting-visible && !(root.track-toast-active && root.music-has-media) && !root.ringing-active;
+                property <bool> show-greeting: root.startup-entered && root.greeting-visible && !root.hud-active && !root.ai-toast-active && !(root.track-toast-active && root.music-has-media) && !root.ringing-active;
                 x: 0px;
                 y: 0px;
                 width: parent.width;
@@ -1219,9 +1620,9 @@ export component NotchWindow inherits Window {
                 }
             }
 
-            // Top 34px Compact Bar (smoothly fades out while Now Playing or Startup Greeting banner is showing)
+            // Top 34px Compact Bar (smoothly fades out while Now Playing, AI Toast, or Startup Greeting banner is showing)
             Rectangle {
-                property <bool> show-bar: !(root.track-toast-active && root.music-has-media && !root.ringing-active) && !(root.greeting-active && !root.ringing-active);
+                property <bool> show-bar: !(root.drag-trash-visible && root.drag-over-shelf) && !(root.hud-active && !root.ringing-active) && !(root.track-toast-active && root.music-has-media && !root.ringing-active) && !(root.greeting-active && !root.ringing-active) && !(root.ai-toast-active && !root.ringing-active);
                 x: 0px;
                 y: self.show-bar ? 0px : -4px;
                 width: parent.width;
@@ -1349,18 +1750,14 @@ export component NotchWindow inherits Window {
                     if !root.ringing-active && root.ai-attention-count == 0 && !root.timer-running && !root.music-has-media : HorizontalLayout {
                         spacing: 6px;
                         Image {
-                            source: root.ai-active-count > 0
-                                ? @image-url("../assets/icons/bot.svg")
-                                : @image-url("../assets/icons/clock.svg");
+                            source: @image-url("../assets/icons/clock.svg");
                             width: 13px;
                             height: 13px;
                             y: (parent.height - self.height) / 2;
-                            colorize: root.ai-active-count > 0 ? #d4d7df : #7a7f8d;
+                            colorize: #7a7f8d;
                         }
                         Text {
-                            text: root.ai-active-count > 0
-                                ? (root.ai-active-count == 1 ? "1 agent" : root.ai-active-count + " agents")
-                                : root.clock-date;
+                            text: root.clock-date;
                             
                             font-size: 11.5px;
                             font-weight: 500;
@@ -1469,7 +1866,7 @@ export component NotchWindow inherits Window {
             // COMPACT TRACK-CHANGE BANNER ("Now Playing" + semibold larger song title)
             // Rendered above the 34px bar so hover backward/skip buttons receive clicks cleanly
             now-playing-toast := Rectangle {
-                property <bool> show-toast: root.track-toast-active && root.music-has-media && !root.ringing-active;
+                property <bool> show-toast: root.track-toast-active && root.music-has-media && !root.ringing-active && !root.ai-toast-active && !root.hud-active;
                 x: 0px;
                 y: self.show-toast ? 0px : 5px;
                 width: parent.width;
@@ -1614,9 +2011,108 @@ export component NotchWindow inherits Window {
                 }
             }
 
+            // COMPACT AI NOTIFICATION BANNER (Answer ready / Completed / Error)
+            ai-notif-toast := Rectangle {
+                property <bool> show-ai-toast: root.ai-toast-active && !root.ringing-active && !root.hud-active;
+                x: 0px;
+                y: self.show-ai-toast ? 0px : 5px;
+                width: parent.width;
+                height: 66px;
+                opacity: self.show-ai-toast ? 1.0 : 0.0;
+                animate opacity { duration: 220ms; easing: ease-in-out; }
+                animate y { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+
+                if self.show-ai-toast : TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => { root.ai-toast-clicked(); }
+                }
+
+                if self.show-ai-toast : HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        horizontal-stretch: 1;
+
+                        Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            border-radius: 10px;
+                            background: root.ai-toast-kind == "error" ? #261416 : #141720;
+                            border-width: 1px;
+                            border-color: root.ai-toast-kind == "error" ? #59282d : #242938;
+                            y: (parent.height - self.height) / 2;
+
+                            NotchAiProviderIcon {
+                                provider-id: root.ai-toast-provider-id;
+                                error-tint: root.ai-toast-kind == "error";
+                                width: 18px;
+                                height: 18px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+
+                            HorizontalLayout {
+                                spacing: 5px;
+                                alignment: start;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: root.ai-toast-kind == "error"
+                                        ? #f08080
+                                        : (root.ai-toast-kind == "completed" ? #6ee7b7 : #38bdf8);
+                                }
+                                Text {
+                                    text: root.ai-toast-title != "" ? root.ai-toast-title : "AI Update";
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: #ffffff;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Text {
+                                text: root.ai-toast-message;
+                                font-size: 11.5px;
+                                font-weight: 400;
+                                color: #b8bcc8;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    NotchIconBtn {
+                        icon: @image-url("../assets/icons/x.svg");
+                        size: 22px;
+                        icon-size: 10px;
+                        circular: true;
+                        ghost: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.ai-toast-dismiss(); }
+                    }
+                }
+            }
+
             // Mini-Lyrics Strip (Active lyric + Faded next lyric, both with smooth cross-fade)
             Rectangle {
-                property <bool> show-mini: !root.track-toast-active && !root.greeting-active && root.show-lyrics && root.music-has-media && !root.ringing-active;
+                property <bool> show-mini: !root.track-toast-active && !root.greeting-active && !root.ai-toast-active && root.show-lyrics && root.music-has-media && !root.ringing-active;
                 x: 0px;
                 y: 33px;
                 width: parent.width;
@@ -1705,6 +2201,39 @@ export component NotchWindow inherits Window {
                     animate opacity { duration: 220ms; easing: ease-in-out; }
                 }
             }
+
+            // Drop-to-Shelf overlay shown while dragging files over the pill body
+            if root.drag-trash-visible && root.drag-over-shelf : Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                background: #0a1424;
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Image {
+                        source: @image-url("../assets/icons/folder-plus.svg");
+                        width: 16px;
+                        height: 16px;
+                        colorize: #9ec1ff;
+                    }
+                    Text {
+                        text: root.shelf-has-items
+                            ? "Drop to add to Library (" + root.shelf-count + ")"
+                            : "Drop to add to Library";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: #ffffff;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
         }
 
         // ============================================================
@@ -1757,7 +2286,7 @@ export component NotchWindow inherits Window {
                     }
                 }
 
-                // Dead-Center: 5 Clean Navigation Icons (no pill bar!)
+                // Dead-Center: 7 Clean Navigation Icons (no pill bar!)
                 HorizontalLayout {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
@@ -1786,7 +2315,7 @@ export component NotchWindow inherits Window {
                     NotchNavIconBtn {
                         icon: @image-url("../assets/icons/bot.svg");
                         active: root.active-tab-index == 3;
-                        has-dot: root.ai-attention-count > 0;
+                        has-dot: root.ai-attention-count > 0 || root.ai-prompts.length > 0;
                         dot-color: #e5922e;
                         y: (parent.height - self.height) / 2;
                         clicked => { root.select-tab("ai"); }
@@ -1807,6 +2336,12 @@ export component NotchWindow inherits Window {
                             root.select-tab("system");
                             root.sys-refresh-now();
                         }
+                    }
+                    NotchNavIconBtn {
+                        icon: @image-url("../assets/icons/clipboard.svg");
+                        active: root.active-tab-index == 6;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.select-tab("clipboard"); }
                     }
                 }
 
@@ -1978,11 +2513,11 @@ export component NotchWindow inherits Window {
                 }
 
                 pager-strip := Rectangle {
-                    // Fixed 472px stride (448px page + 24px dark gap between pages) across 6 pages:
-                    // 0=Home, 1=Library, 2=Media Control, 3=AI Monitor, 4=Alarm & Timer, 5=System
+                    // Fixed 472px stride (448px page + 24px dark gap between pages) across 7 pages:
+                    // 0=Home, 1=Library, 2=Media Control, 3=AI Monitor, 4=Alarm & Timer, 5=System, 6=Clipboard
                     x: -root.active-tab-index * 472px + root.swipe-drag-x;
                     y: 0px;
-                    width: 2832px;
+                    width: 3304px;
                     height: pager-viewport.height;
 
                     animate x { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
@@ -2000,14 +2535,17 @@ export component NotchWindow inherits Window {
                             height: 100%;
                             spacing: 8px;
 
+                            // Explicit height (page height minus the two fixed footer
+                            // strips) so the 100%-tall cards can never claim the full
+                            // page and push the world clock / peripherals strips below
+                            // the pager's clip edge.
                             HorizontalLayout {
-                                vertical-stretch: 1;
+                                height: parent.height - (root.world-clocks.length > 0 ? 56px : 30px);
                                 spacing: 10px;
 
                                 // Left Card: Media Glance (no Library button; swipeable + clickable)
                                 Rectangle {
                                     horizontal-stretch: 1;
-                                    height: 100%;
                                     border-radius: 16px;
                                     background: #121318;
                                     border-width: 1px;
@@ -2177,7 +2715,6 @@ export component NotchWindow inherits Window {
                             // Right Column: AI Highlight + Alarm/Timer filling exact full height 50/50 flush
                             Rectangle {
                                 width: 214px;
-                                height: 100%;
 
                                 // Top Right Card: Single Highlighted AI Session (no "AI Monitor" title)
                                 Rectangle {
@@ -2271,24 +2808,11 @@ export component NotchWindow inherits Window {
                                             HorizontalLayout {
                                                 spacing: 5px;
                                                 horizontal-stretch: 1;
-                                                Image {
-                                                    source: root.ai-sessions[0].provider_id == "claude_code"
-                                                        ? @image-url("../assets/icons/ai-claude.svg")
-                                                        : (root.ai-sessions[0].provider_id == "codex"
-                                                            ? @image-url("../assets/icons/ai-codex.svg")
-                                                            : (root.ai-sessions[0].provider_id == "gemini"
-                                                                ? @image-url("../assets/icons/ai-gemini.svg")
-                                                                : (root.ai-sessions[0].provider_id == "aider"
-                                                                    ? @image-url("../assets/icons/ai-aider.svg")
-                                                                    : @image-url("../assets/icons/bot.svg"))));
+                                                NotchAiProviderIcon {
+                                                    provider-id: root.ai-sessions[0].provider_id;
                                                     width: 13px;
                                                     height: 13px;
                                                     y: (parent.height - self.height) / 2;
-                                                    colorize: root.ai-sessions[0].provider_id == "claude_code"
-                                                        ? #d97757
-                                                        : (root.ai-sessions[0].provider_id == "gemini"
-                                                            ? #60a5fa
-                                                            : (root.ai-sessions[0].provider_id == "aider" ? #6ee7b7 : #e4e6ec));
                                                 }
                                                 Text {
                                                     horizontal-stretch: 1;
@@ -2531,9 +3055,61 @@ export component NotchWindow inherits Window {
                             }
                             } // end Home top HorizontalLayout
 
+                            // Home: World clock strip (DST-aware, curated zones)
+                            if root.world-clocks.length > 0 : Rectangle {
+                                height: 18px;
+                                background: transparent;
+
+                                HorizontalLayout {
+                                    padding-left: 4px;
+                                    padding-right: 4px;
+                                    spacing: 10px;
+                                    alignment: center;
+
+                                    if root.has-weather : HorizontalLayout {
+                                        spacing: 4px;
+                                        alignment: center;
+
+                                        Image {
+                                            source: @image-url("../assets/icons/sun.svg");
+                                            width: 12px;
+                                            height: 12px;
+                                            y: (parent.height - self.height) / 2;
+                                            colorize: #e5b567;
+                                        }
+                                        Text {
+                                            text: root.weather-text;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: #b6bac6;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    for wc in root.world-clocks : HorizontalLayout {
+                                        spacing: 4px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: wc.label;
+                                            font-size: 9.5px;
+                                            color: #7a7f8d;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: wc.time_text;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: #b6bac6;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
                             // Home Footer: Wireless Peripherals Battery Strip (swipeable + click to open System)
                             Rectangle {
-                                height: 24px;
+                                height: 22px;
                                 background: transparent;
 
                                 TouchArea {
@@ -2657,7 +3233,7 @@ export component NotchWindow inherits Window {
                                             }
                                         }
 
-                                        if dev.wireless && dev.battery_percent < 0 : Text {
+                                        if dev.wireless && dev.battery_percent < 0 && root.sys-peripherals.length <= 2 : Text {
                                             text: "Wireless";
                                             
                                             font-size: 10px;
@@ -2666,7 +3242,7 @@ export component NotchWindow inherits Window {
                                             vertical-alignment: center;
                                         }
 
-                                        if !dev.wireless : Text {
+                                        if !dev.wireless && root.sys-peripherals.length <= 2 : Text {
                                             text: "Wired";
                                             
                                             font-size: 10px;
@@ -2811,14 +3387,13 @@ export component NotchWindow inherits Window {
                                 border-width: 1px;
                                 border-color: #1e2028;
 
-                                // Draft state: Interactive Tick-Ruler Slider (matching reference image)
-                                if !root.timer-exists : VerticalLayout {
-                                    padding-left: 14px;
-                                    padding-right: 14px;
-                                    padding-top: 10px;
-                                    padding-bottom: 10px;
+                                // Timer dial stays available so several timers can run concurrently
+                                VerticalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
                                     spacing: 6px;
-                                    alignment: space-between;
 
                                     // Center-Fixed Cylindrical Rotating Dial Slider (side-view wheel with L/R fade)
                                     dial-viewport := Rectangle {
@@ -2951,75 +3526,157 @@ export component NotchWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                     }
-                                }
 
-                                // Running / Paused Timer View
-                                if root.timer-exists : VerticalLayout {
-                                    padding: 14px;
-                                    spacing: 12px;
-                                    alignment: center;
+                                    // Active timers list
+                                    if root.timer-items.length == 0 : Text {
+                                        text: "No timers yet - spin the dial and start one";
+                                        font-size: 10.5px;
+                                        color: #6b707d;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        vertical-stretch: 1;
+                                    }
 
-                                    HorizontalLayout {
-                                        alignment: space-between;
-                                        spacing: 10px;
+                                    if root.timer-items.length > 0 : Flickable {
+                                        vertical-stretch: 1;
+                                        viewport-height: timer-list-col.preferred-height;
+                                        timer-list-col := VerticalLayout {
+                                            spacing: 4px;
+                                            for tm in root.timer-items : Rectangle {
+                                                height: 32px;
+                                                border-radius: 10px;
+                                                background: #181a20;
+                                                border-width: 1px;
+                                                border-color: tm.finished ? #5a2b2b : #20222c;
 
-                                        VerticalLayout {
-                                            alignment: center;
-                                            spacing: 2px;
-                                            Text {
-                                                text: root.timer-remaining-text;
-                                                
-                                                font-size: 28px;
-                                                font-weight: 600;
-                                                color: root.timer-finished ? #f08888 : #e5922e;
-                                            }
-                                            Text {
-                                                text: root.timer-finished ? "Timer finished" : (root.timer-running ? "Counting down" : "Paused");
-                                                
-                                                font-size: 11px;
-                                                color: #8b909d;
-                                            }
-                                        }
+                                                HorizontalLayout {
+                                                    padding-left: 9px;
+                                                    padding-right: 4px;
+                                                    spacing: 6px;
+                                                    alignment: space-between;
 
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            alignment: end;
-                                            if !root.timer-finished : NotchButton {
-                                                label: root.timer-running ? "Pause" : "Resume";
-                                                amber: !root.timer-running;
-                                                btn-height: 30px;
-                                                y: (parent.height - self.height) / 2;
-                                                clicked => { root.timer-pause-resume(); }
-                                            }
-                                            NotchIconBtn {
-                                                icon: @image-url("../assets/icons/rotate-ccw.svg");
-                                                size: 30px;
-                                                circular: true;
-                                                y: (parent.height - self.height) / 2;
-                                                clicked => { root.timer-reset(); }
-                                            }
-                                            NotchIconBtn {
-                                                icon: @image-url("../assets/icons/x.svg");
-                                                size: 30px;
-                                                circular: true;
-                                                danger: true;
-                                                y: (parent.height - self.height) / 2;
-                                                clicked => { root.timer-cancel(); }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: tm.label;
+                                                            font-size: 11px;
+                                                            font-weight: 600;
+                                                            color: tm.finished ? #f08888 : #e4e6ec;
+                                                            overflow: elide;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        Text {
+                                                            text: tm.finished
+                                                                ? "Done"
+                                                                : (tm.paused
+                                                                    ? tm.remaining_text + " · paused"
+                                                                    : tm.remaining_text);
+                                                            font-size: 11px;
+                                                            font-weight: 600;
+                                                            color: tm.finished
+                                                                ? #f08888
+                                                                : (tm.paused ? #8b909d : #e5922e);
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    HorizontalLayout {
+                                                        spacing: 2px;
+                                                        if !tm.finished : NotchIconBtn {
+                                                            icon: tm.running
+                                                                ? @image-url("../assets/icons/pause.svg")
+                                                                : @image-url("../assets/icons/play.svg");
+                                                            size: 24px;
+                                                            icon-size: 11px;
+                                                            circular: true;
+                                                            ghost: true;
+                                                            y: (parent.height - self.height) / 2;
+                                                            clicked => { root.timer-pause-resume-id(tm.id); }
+                                                        }
+                                                        NotchIconBtn {
+                                                            icon: @image-url("../assets/icons/rotate-ccw.svg");
+                                                            size: 24px;
+                                                            icon-size: 11px;
+                                                            circular: true;
+                                                            ghost: true;
+                                                            y: (parent.height - self.height) / 2;
+                                                            clicked => { root.timer-reset-id(tm.id); }
+                                                        }
+                                                        NotchIconBtn {
+                                                            icon: @image-url("../assets/icons/x.svg");
+                                                            size: 24px;
+                                                            icon-size: 11px;
+                                                            circular: true;
+                                                            ghost: true;
+                                                            danger: true;
+                                                            y: (parent.height - self.height) / 2;
+                                                            clicked => { root.timer-cancel-id(tm.id); }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
 
+                                    // Stopwatch card
                                     Rectangle {
-                                        height: 4px;
-                                        border-radius: 2px;
-                                        background: #2b1b0c;
-                                        Rectangle {
-                                            x: 0px;
-                                            y: 0px;
-                                            height: 100%;
-                                            width: parent.width * Math.clamp(root.timer-progress, 0.0, 1.0);
-                                            border-radius: 2px;
-                                            background: #e5922e;
+                                        height: 32px;
+                                        border-radius: 10px;
+                                        background: #14161c;
+                                        border-width: 1px;
+                                        border-color: #1f222c;
+
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 4px;
+                                            spacing: 6px;
+                                            alignment: space-between;
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Image {
+                                                    source: @image-url("../assets/icons/clock.svg");
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    colorize: #8b909d;
+                                                }
+                                                Text {
+                                                    text: "Stopwatch";
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: #b6bac6;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: root.stopwatch-text;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: root.stopwatch-running ? #60a5fa : #e4e6ec;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 2px;
+                                                NotchButton {
+                                                    label: root.stopwatch-running ? "Pause" : "Start";
+                                                    primary: root.stopwatch-running;
+                                                    btn-height: 22px;
+                                                    radius: 11px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    clicked => { root.stopwatch-toggle(); }
+                                                }
+                                                NotchIconBtn {
+                                                    icon: @image-url("../assets/icons/rotate-ccw.svg");
+                                                    size: 24px;
+                                                    icon-size: 11px;
+                                                    circular: true;
+                                                    ghost: true;
+                                                    y: (parent.height - self.height) / 2;
+                                                    clicked => { root.stopwatch-reset(); }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3095,6 +3752,48 @@ export component NotchWindow inherits Window {
                                                     root.alarm-add(root.alarm-draft-hour, root.alarm-draft-min, root.alarm-draft-repeat-mode);
                                                 }
                                             }
+                                        }
+                                    }
+
+                                    // One-shot reminders (reuse the alarm engine)
+                                    HorizontalLayout {
+                                        height: 24px;
+                                        spacing: 4px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: "Remind me";
+                                            font-size: 10.5px;
+                                            color: #7a7f8d;
+                                            vertical-alignment: center;
+                                        }
+                                        NotchButton {
+                                            label: "5m";
+                                            btn-height: 22px;
+                                            radius: 11px;
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => { root.reminder-add(5); }
+                                        }
+                                        NotchButton {
+                                            label: "15m";
+                                            btn-height: 22px;
+                                            radius: 11px;
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => { root.reminder-add(15); }
+                                        }
+                                        NotchButton {
+                                            label: "30m";
+                                            btn-height: 22px;
+                                            radius: 11px;
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => { root.reminder-add(30); }
+                                        }
+                                        NotchButton {
+                                            label: "1h";
+                                            btn-height: 22px;
+                                            radius: 11px;
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => { root.reminder-add(60); }
                                         }
                                     }
 
@@ -3175,7 +3874,7 @@ export component NotchWindow inherits Window {
                     // ========================================================
                     // PAGE 3: AI AGENT ACTIVITY — Grouped per AI + Blue AI Limits Dropdown
                     // ========================================================
-                    Rectangle {
+                    ai-page := Rectangle {
                         x: 1416px;
                         y: 0px;
                         width: 448px;
@@ -3184,7 +3883,85 @@ export component NotchWindow inherits Window {
                         VerticalLayout {
                             spacing: 8px;
 
-                            if root.ai-attention-count > 0 : HorizontalLayout {
+                            if root.ai-prompts.length > 0 : HorizontalLayout {
+                                height: 24px;
+                                alignment: space-between;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    alignment: start;
+
+                                    Rectangle {
+                                        height: 22px;
+                                        border-radius: 11px;
+                                        background: root.ai-subtab == 0 ? #222530 : (sub-sess-ta.has-hover ? #171921 : transparent);
+                                        border-width: root.ai-subtab == 0 ? 1px : 0px;
+                                        border-color: #2f3342;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            Text {
+                                                text: "Sessions";
+                                                font-size: 10px;
+                                                font-weight: root.ai-subtab == 0 ? 700 : 500;
+                                                color: root.ai-subtab == 0 ? #ffffff : #8b909d;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        sub-sess-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.ai-prompt-input-focus(false);
+                                                root.ai-subtab = 0;
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 22px;
+                                        border-radius: 11px;
+                                        background: root.ai-subtab == 1 ? #291c0d : (sub-pr-ta.has-hover ? #171921 : transparent);
+                                        border-width: root.ai-subtab == 1 ? 1px : 0px;
+                                        border-color: #5e3f16;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 5px;
+                                            Rectangle {
+                                                width: 5px;
+                                                height: 5px;
+                                                border-radius: 2.5px;
+                                                background: #e5922e;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                            Text {
+                                                text: "Prompts (" + root.ai-prompts.length + ")";
+                                                font-size: 10px;
+                                                font-weight: root.ai-subtab == 1 ? 700 : 500;
+                                                color: root.ai-subtab == 1 ? #ffffff : #e5a95a;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        sub-pr-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.expanded-ai-usage-provider = "";
+                                                root.ai-subtab = 1;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.ai-subtab == 1 : NotchButton {
+                                    label: "Dismiss all";
+                                    btn-height: 20px;
+                                    radius: 10px;
+                                    clicked => { root.ai-clear-prompts(); }
+                                }
+                            }
+
+                            if root.ai-attention-count > 0 && root.ai-subtab == 0 : HorizontalLayout {
                                 height: 24px;
                                 alignment: space-between;
                                 spacing: 8px;
@@ -3216,7 +3993,7 @@ export component NotchWindow inherits Window {
                                 }
                             }
 
-                            if root.ai-groups.length == 0 : Rectangle {
+                            if root.ai-subtab == 0 && root.ai-groups.length == 0 : Rectangle {
                                 vertical-stretch: 1;
                                 border-radius: 16px;
                                 background: #111216;
@@ -3230,7 +4007,7 @@ export component NotchWindow inherits Window {
                                 }
                             }
 
-                            if root.ai-groups.length > 0 : Rectangle {
+                            if root.ai-subtab == 0 && root.ai-groups.length > 0 : Rectangle {
                                 vertical-stretch: 1;
                                 clip: true;
 
@@ -3313,24 +4090,13 @@ export component NotchWindow inherits Window {
                                                 width: 216px;
                                                 grp: pair.left;
                                                 expanded-provider: root.expanded-ai-usage-provider;
-                                                usage-clicked(g) => {
-                                                    if root.expanded-ai-usage-provider == g.provider_name {
-                                                        root.expanded-ai-usage-provider = "";
-                                                    } else {
-                                                        root.popup-ai-pct = g.usage_pct;
-                                                        root.popup-ai-text = g.usage_text;
-                                                        root.popup-ai-window = g.usage_window;
-                                                        root.popup-ai-reset = g.usage_reset;
-                                                        root.popup-ai-has-5h = g.has_5h;
-                                                        root.popup-ai-5h-pct = g.usage_5h_pct;
-                                                        root.popup-ai-5h-num = g.usage_5h_num;
-                                                        root.popup-ai-5h-reset = g.usage_5h_reset;
-                                                        root.popup-ai-has-7d = g.has_7d;
-                                                        root.popup-ai-7d-pct = g.usage_7d_pct;
-                                                        root.popup-ai-7d-num = g.usage_7d_num;
-                                                        root.popup-ai-7d-reset = g.usage_7d_reset;
-                                                        root.expanded-ai-usage-provider = g.provider_name;
-                                                    }
+                                                usage-clicked(g, abs-right, abs-top, abs-bottom) => {
+                                                    root.toggle-ai-usage-popup(
+                                                        g,
+                                                        abs-right - ai-page.absolute-position.x,
+                                                        abs-top - ai-page.absolute-position.y,
+                                                        abs-bottom - ai-page.absolute-position.y
+                                                    );
                                                 }
                                                 open-session(sid) => { root.ai-open-session(sid); }
                                                 dismiss-session(sid) => { root.ai-dismiss-session(sid); }
@@ -3340,24 +4106,13 @@ export component NotchWindow inherits Window {
                                                 width: 216px;
                                                 grp: pair.right;
                                                 expanded-provider: root.expanded-ai-usage-provider;
-                                                usage-clicked(g) => {
-                                                    if root.expanded-ai-usage-provider == g.provider_name {
-                                                        root.expanded-ai-usage-provider = "";
-                                                    } else {
-                                                        root.popup-ai-pct = g.usage_pct;
-                                                        root.popup-ai-text = g.usage_text;
-                                                        root.popup-ai-window = g.usage_window;
-                                                        root.popup-ai-reset = g.usage_reset;
-                                                        root.popup-ai-has-5h = g.has_5h;
-                                                        root.popup-ai-5h-pct = g.usage_5h_pct;
-                                                        root.popup-ai-5h-num = g.usage_5h_num;
-                                                        root.popup-ai-5h-reset = g.usage_5h_reset;
-                                                        root.popup-ai-has-7d = g.has_7d;
-                                                        root.popup-ai-7d-pct = g.usage_7d_pct;
-                                                        root.popup-ai-7d-num = g.usage_7d_num;
-                                                        root.popup-ai-7d-reset = g.usage_7d_reset;
-                                                        root.expanded-ai-usage-provider = g.provider_name;
-                                                    }
+                                                usage-clicked(g, abs-right, abs-top, abs-bottom) => {
+                                                    root.toggle-ai-usage-popup(
+                                                        g,
+                                                        abs-right - ai-page.absolute-position.x,
+                                                        abs-top - ai-page.absolute-position.y,
+                                                        abs-bottom - ai-page.absolute-position.y
+                                                    );
                                                 }
                                                 open-session(sid) => { root.ai-open-session(sid); }
                                                 dismiss-session(sid) => { root.ai-dismiss-session(sid); }
@@ -3377,6 +4132,270 @@ export component NotchWindow inherits Window {
                                     background: #3a3e4d;
                                 }
                             }
+
+                            // Interactive Pending Prompts & Questions multi-tab panel
+                            if root.ai-subtab == 1 && root.ai-prompts.length > 0 : VerticalLayout {
+                                property <int> safe-idx: Math.clamp(root.ai-prompt-active-index, 0, Math.max(0, root.ai-prompts.length - 1));
+                                property <NotchAiPromptUi> cur-p: root.ai-prompts[self.safe-idx];
+                                vertical-stretch: 1;
+                                spacing: 6px;
+
+                                // Multi-question horizontal tab strip
+                                prompt-tabs-flick := Flickable {
+                                    height: 24px;
+                                    viewport-width: Math.max(prompt-tabs-row.preferred-width, self.width);
+                                    viewport-height: 24px;
+
+                                    prompt-tabs-row := HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: start;
+
+                                        for pr[pi] in root.ai-prompts : Rectangle {
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: pi == safe-idx ? #222633 : (ptab-ta.has-hover ? #181a22 : #121318);
+                                            border-width: 1px;
+                                            border-color: pi == safe-idx ? #3b4259 : #1f222c;
+
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 5px;
+                                                spacing: 5px;
+                                                alignment: start;
+
+                                                Rectangle {
+                                                    width: 5px;
+                                                    height: 5px;
+                                                    border-radius: 2.5px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    background: pr.is_test ? #38bdf8 : #e5922e;
+                                                }
+
+                                                Text {
+                                                    text: pr.tab_label;
+                                                    font-size: 9.5px;
+                                                    font-weight: pi == safe-idx ? 700 : 500;
+                                                    color: pi == safe-idx ? #ffffff : #9ea3b0;
+                                                    vertical-alignment: center;
+                                                    max-width: 112px;
+                                                    overflow: elide;
+                                                }
+
+                                                NotchIconBtn {
+                                                    icon: @image-url("../assets/icons/x.svg");
+                                                    size: 14px;
+                                                    icon-size: 8px;
+                                                    circular: true;
+                                                    ghost: true;
+                                                    y: (parent.height - self.height) / 2;
+                                                    clicked => { root.ai-dismiss-prompt(pr.id); }
+                                                }
+                                            }
+
+                                            ptab-ta := TouchArea {
+                                                width: parent.width - 18px;
+                                                height: parent.height;
+                                                x: 0px;
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.ai-prompt-active-index = pi;
+                                                    root.ai-prompt-reply-draft = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Active interactive prompt card
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    border-radius: 14px;
+                                    background: #14120f;
+                                    border-width: 1px;
+                                    border-color: cur-p.is_test ? #24405c : #543a16;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        padding: 9px;
+                                        spacing: 6px;
+
+                                        // Header: Provider + Project + Kind Pill + Open Session
+                                        HorizontalLayout {
+                                            height: 18px;
+                                            alignment: space-between;
+                                            spacing: 6px;
+
+                                            HorizontalLayout {
+                                                spacing: 5px;
+                                                horizontal-stretch: 1;
+                                                NotchAiProviderIcon {
+                                                    provider-id: cur-p.provider_id;
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+                                                Text {
+                                                    text: cur-p.title != "" ? cur-p.title : (cur-p.provider_name + " · " + cur-p.project_name);
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                    color: #ffffff;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Rectangle {
+                                                    height: 16px;
+                                                    border-radius: 8px;
+                                                    background: cur-p.is_test ? #12263a : #33220d;
+                                                    border-width: 1px;
+                                                    border-color: cur-p.is_test ? #2a5680 : #6b4718;
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        padding-right: 6px;
+                                                        Text {
+                                                            text: cur-p.is_test
+                                                                ? "Test Prompt"
+                                                                : (cur-p.kind == "approval"
+                                                                    ? "Approval"
+                                                                    : (cur-p.kind == "question" ? "Question" : "Input"));
+                                                            font-size: 8.5px;
+                                                            font-weight: 600;
+                                                            color: cur-p.is_test ? #38bdf8 : #f0a342;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                if !cur-p.is_test : NotchIconBtn {
+                                                    icon: @image-url("../assets/icons/external-link.svg");
+                                                    size: 16px;
+                                                    icon-size: 9px;
+                                                    circular: true;
+                                                    ghost: true;
+                                                    clicked => { root.ai-open-session(cur-p.session_id); }
+                                                }
+                                            }
+                                        }
+
+                                        // Scrollable Prompt Question / Request Body
+                                        prompt-body-flick := Flickable {
+                                            vertical-stretch: 1;
+                                            viewport-width: self.width;
+                                            viewport-height: Math.max(prompt-body-txt.preferred-height + 4px, self.height);
+
+                                            prompt-body-txt := Text {
+                                                width: prompt-body-flick.width - 4px;
+                                                text: cur-p.prompt_text;
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                color: #e4e6ec;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        // Quick-reply option chips (when options exist)
+                                        if cur-p.opt1 != "" : HorizontalLayout {
+                                            height: 24px;
+                                            spacing: 5px;
+                                            alignment: start;
+
+                                            NotchButton {
+                                                label: cur-p.opt1;
+                                                amber: true;
+                                                btn-height: 23px;
+                                                radius: 11.5px;
+                                                clicked => {
+                                                    root.ai-prompt-reply-draft = "";
+                                                    root.ai-respond-prompt(cur-p.id, cur-p.opt1);
+                                                }
+                                            }
+                                            if cur-p.opt2 != "" : NotchButton {
+                                                label: cur-p.opt2;
+                                                btn-height: 23px;
+                                                radius: 11.5px;
+                                                clicked => {
+                                                    root.ai-prompt-reply-draft = "";
+                                                    root.ai-respond-prompt(cur-p.id, cur-p.opt2);
+                                                }
+                                            }
+                                            if cur-p.opt3 != "" : NotchButton {
+                                                label: cur-p.opt3;
+                                                btn-height: 23px;
+                                                radius: 11.5px;
+                                                clicked => {
+                                                    root.ai-prompt-reply-draft = "";
+                                                    root.ai-respond-prompt(cur-p.id, cur-p.opt3);
+                                                }
+                                            }
+                                        }
+
+                                        // Direct text reply bar
+                                        HorizontalLayout {
+                                            height: 26px;
+                                            spacing: 6px;
+
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: 26px;
+                                                border-radius: 13px;
+                                                background: #0b0c10;
+                                                border-width: 1px;
+                                                border-color: reply-input.has-focus ? #38bdf8 : #262933;
+
+                                                if root.ai-prompt-reply-draft == "" : Text {
+                                                    x: 10px;
+                                                    width: parent.width - 20px;
+                                                    height: parent.height;
+                                                    text: "Type a reply to " + cur-p.provider_name + "...";
+                                                    font-size: 10px;
+                                                    color: #5b606e;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                reply-input := TextInput {
+                                                    x: 10px;
+                                                    width: parent.width - 20px;
+                                                    height: parent.height;
+                                                    text <=> root.ai-prompt-reply-draft;
+                                                    font-size: 10.5px;
+                                                    color: #ffffff;
+                                                    vertical-alignment: center;
+                                                    single-line: true;
+                                                    accepted => {
+                                                        if root.ai-prompt-reply-draft != "" {
+                                                            root.ai-respond-prompt(cur-p.id, root.ai-prompt-reply-draft);
+                                                            root.ai-prompt-reply-draft = "";
+                                                        }
+                                                    }
+                                                }
+
+                                                TouchArea {
+                                                    mouse-cursor: text;
+                                                    clicked => {
+                                                        root.ai-prompt-input-focus(true);
+                                                        reply-input.focus();
+                                                    }
+                                                }
+                                            }
+
+                                            NotchButton {
+                                                label: "Send";
+                                                primary: root.ai-prompt-reply-draft != "";
+                                                disabled: root.ai-prompt-reply-draft == "";
+                                                btn-height: 26px;
+                                                radius: 13px;
+                                                clicked => {
+                                                    root.ai-respond-prompt(cur-p.id, root.ai-prompt-reply-draft);
+                                                    root.ai-prompt-reply-draft = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Full-page click-outside dismiss overlay for AI Limits Dropdown
@@ -3386,12 +4405,18 @@ export component NotchWindow inherits Window {
                             clicked => { root.expanded-ai-usage-provider = ""; }
                         }
 
-                        // Compact Floating Blue AI Limits Dropdown (matches reference screenshot)
+                        // Compact Floating Blue AI Limits Dropdown (anchored to clicked provider ring)
                         if root.expanded-ai-usage-provider != "" : Rectangle {
-                            x: parent.width - self.width - 2px;
-                            y: 26px;
-                            width: 198px;
-                            height: (root.popup-ai-has-5h && root.popup-ai-has-7d) ? 128px : 68px;
+                            property <length> pop-w: 198px;
+                            property <length> pop-h: (root.popup-ai-has-5h && root.popup-ai-has-7d) ? 128px : 68px;
+                            property <length> below-y: root.popup-ai-anchor-bottom + 4px;
+                            property <length> above-y: root.popup-ai-anchor-top - self.pop-h - 4px;
+                            x: Math.clamp(root.popup-ai-anchor-right - self.pop-w, 2px, Math.max(2px, ai-page.width - self.pop-w - 2px));
+                            y: (self.below-y + self.pop-h <= ai-page.height - 2px)
+                                ? Math.max(2px, self.below-y)
+                                : Math.clamp(self.above-y, 2px, Math.max(2px, ai-page.height - self.pop-h - 2px));
+                            width: self.pop-w;
+                            height: self.pop-h;
                             border-radius: 14px;
                             background: #101218;
                             border-width: 1px;
@@ -3415,7 +4440,7 @@ export component NotchWindow inherits Window {
 
                                     NotchLargeUsageRing {
                                         percent: root.popup-ai-has-5h ? root.popup-ai-5h-pct : root.popup-ai-pct;
-                                        pct-text: root.popup-ai-has-5h ? root.popup-ai-5h-num : root.popup-ai-text;
+                                        pct-text: root.popup-ai-has-5h ? root.popup-ai-5h-num : root.popup-ai-num;
                                         ring-color: #38bdf8;
                                         y: (parent.height - self.height) / 2;
                                     }
@@ -3434,7 +4459,7 @@ export component NotchWindow inherits Window {
                                             color: #9ea3b0;
                                         }
                                         Text {
-                                            text: (root.popup-ai-has-5h ? root.popup-ai-5h-num : root.popup-ai-text) + "% used";
+                                            text: (root.popup-ai-has-5h ? root.popup-ai-5h-num : root.popup-ai-num) + "% used";
                                             
                                             font-size: 13.5px;
                                             font-weight: 700;
@@ -4182,13 +5207,56 @@ export component NotchWindow inherits Window {
                                         color: #ffffff;
                                         vertical-alignment: center;
                                     }
+                                    if root.ocr-busy || root.ocr-status != "" : Text {
+                                        text: root.ocr-busy ? "Reading text..." : root.ocr-status;
+                                        font-size: 10px;
+                                        color: root.ocr-busy ? #e5922e : #8b909d;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
                                 }
 
-                                // Grouped capture icon buttons together in one sleek pill + close
+                                // OCR drop pill (only while dragging an image item) + Capture pill
                                 HorizontalLayout {
                                     spacing: 6px;
                                     alignment: end;
 
+                                    // Distinct OCR pill immediately left of the capture pill.
+                                    // Appears only while dragging an image item; drop image here to OCR.
+                                    if root.image-drag-active : Rectangle {
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: root.drag-over-ocr ? #16311f : #141519;
+                                        border-width: 1px;
+                                        border-color: root.drag-over-ocr ? #4ade80 : #2b6a42;
+                                        animate background { duration: 110ms; }
+                                        animate border-color { duration: 110ms; }
+
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            spacing: 5px;
+                                            alignment: center;
+
+                                            Image {
+                                                source: @image-url("../assets/icons/scan-text.svg");
+                                                width: 12px;
+                                                height: 12px;
+                                                y: (parent.height - self.height) / 2;
+                                                colorize: root.drag-over-ocr ? #4ade80 : #d4d7df;
+                                            }
+                                            Text {
+                                                text: root.drag-over-ocr ? "Drop to OCR" : "OCR";
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: root.drag-over-ocr ? #ffffff : #d4d7df;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    // Grouped capture pill with visible "capture" label
                                     Rectangle {
                                         height: 28px;
                                         border-radius: 14px;
@@ -4197,8 +5265,31 @@ export component NotchWindow inherits Window {
                                         border-color: #24262f;
 
                                         HorizontalLayout {
-                                            padding: 2px;
-                                            spacing: 2px;
+                                            padding-left: 9px;
+                                            padding-right: 2px;
+                                            padding-top: 2px;
+                                            padding-bottom: 2px;
+                                            spacing: 3px;
+                                            alignment: center;
+
+                                            Text {
+                                                text: "Capture";
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: #9ea3b0;
+                                                opacity: 0.5;
+                                                vertical-alignment: center;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 1px;
+                                                    height: 14px;
+                                                    background: #9ea3b0;
+                                                    opacity: 0.5;
+                                                }
+                                            }
 
                                             NotchIconBtn {
                                                 icon: @image-url("../assets/icons/monitor.svg");
@@ -4232,13 +5323,13 @@ export component NotchWindow inherits Window {
                                 }
                             }
 
-                            // Stacked Screenshot History Gallery (slightly left-rotated cards, ZERO hover shadow/box)
+                            // Stacked Library Shelf Gallery (Polaroid images + matching icon cards + file names)
                             if root.shot-history.length == 0 : Rectangle {
                                 vertical-stretch: 1;
                                 border-radius: 16px;
                                 background: #111216;
                                 Text {
-                                    text: "Captured screenshots will stack here";
+                                    text: "Drop files or capture screenshots here";
                                     
                                     font-size: 11.5px;
                                     color: #6b707d;
@@ -4255,46 +5346,71 @@ export component NotchWindow inherits Window {
                                     // Fixed anchor slot so hovering never reflows or jumps neighbors
                                     x: card.base_x;
                                     y: card.y_offset;
-                                    width: 74px;
-                                    height: 74px;
+                                    width: 68px;
+                                    height: 92px;
 
-                                    if card.has_thumb : Image {
-                                        x: card-ta.has-hover ? -12px : 0px;
-                                        y: card-ta.has-hover ? -4px : 0px;
-                                        width: 72px;
-                                        height: 72px;
+                                    if card.kind == "image" && card.has_thumb : Image {
+                                        x: (card-ta.has-hover || rm-ta.has-hover) ? -6px : 0px;
+                                        y: (card-ta.has-hover || rm-ta.has-hover) ? -4px : 0px;
+                                        width: 68px;
+                                        height: 68px;
                                         source: card.thumb;
                                         image-fit: contain;
-                                        transform-rotation: card-ta.has-hover ? 0deg : card.angle_deg * 1deg;
+                                        transform-rotation: (card-ta.has-hover || rm-ta.has-hover) ? 0deg : card.angle_deg * 1deg;
 
                                         animate x { duration: 170ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                                         animate y { duration: 170ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                                         animate transform-rotation { duration: 170ms; easing: ease-out; }
                                     }
 
-                                    if !card.has_thumb : Rectangle {
-                                        x: card-ta.has-hover ? -12px : 0px;
-                                        y: card-ta.has-hover ? -4px : 0px;
-                                        width: 68px;
-                                        height: 68px;
+                                    if !(card.kind == "image" && card.has_thumb) : Rectangle {
+                                        x: (card-ta.has-hover || rm-ta.has-hover) ? -4px : 2px;
+                                        y: (card-ta.has-hover || rm-ta.has-hover) ? -2px : 2px;
+                                        width: 64px;
+                                        height: 64px;
                                         border-radius: 12px;
                                         background: #141519;
                                         border-width: 2.5px;
                                         border-color: #f4f4f6;
+                                        transform-rotation: (card-ta.has-hover || rm-ta.has-hover) ? 0deg : card.angle_deg * 1deg;
                                         animate x { duration: 170ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                                         animate y { duration: 170ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                                        animate transform-rotation { duration: 170ms; easing: ease-out; }
 
                                         Image {
-                                            source: @image-url("../assets/icons/image.svg");
-                                            width: 20px;
-                                            height: 20px;
+                                            source: card.kind == "folder"
+                                                ? @image-url("../assets/icons/folder.svg")
+                                                : (card.kind == "image"
+                                                    ? @image-url("../assets/icons/image.svg")
+                                                    : @image-url("../assets/icons/file.svg"));
+                                            width: 24px;
+                                            height: 24px;
                                             x: (parent.width - self.width) / 2;
                                             y: (parent.height - self.height) / 2;
-                                            colorize: #6b707d;
+                                            colorize: card.kind == "folder"
+                                                ? #e5b567
+                                                : (card.kind == "image" ? #8b909d : #d4d7df);
                                         }
                                     }
 
+                                    Text {
+                                        x: (card-ta.has-hover || rm-ta.has-hover) ? -6px : 0px;
+                                        y: 72px;
+                                        width: 68px;
+                                        height: 16px;
+                                        text: card.name;
+                                        font-size: 9.5px;
+                                        font-weight: 500;
+                                        color: (card-ta.has-hover || rm-ta.has-hover) ? #ffffff : #9ea3b0;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        animate x { duration: 170ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                                    }
+
                                     card-ta := TouchArea {
+                                        width: 68px;
+                                        height: 92px;
                                         property <bool> drag-started: false;
                                         mouse-cursor: pointer;
                                         pointer-event(ev) => {
@@ -4302,8 +5418,10 @@ export component NotchWindow inherits Window {
                                                 self.drag-started = false;
                                             } else if ev.kind == PointerEventKind.up {
                                                 if !self.drag-started && ev.button == PointerEventButton.left {
-                                                    root.library-item-copy(card.id);
+                                                    root.shelf-item-open(card.id);
                                                 }
+                                                self.drag-started = false;
+                                            } else if ev.kind == PointerEventKind.cancel {
                                                 self.drag-started = false;
                                             }
                                         }
@@ -4313,9 +5431,35 @@ export component NotchWindow inherits Window {
                                                 let dy = self.mouse-y - self.pressed-y;
                                                 if Math.abs(dx) > 8px || Math.abs(dy) > 8px {
                                                     self.drag-started = true;
-                                                    root.library-item-drag(card.id);
+                                                    root.shelf-item-drag(card.id);
                                                 }
                                             }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        x: 46px;
+                                        y: -6px;
+                                        width: 16px;
+                                        height: 16px;
+                                        border-radius: 8px;
+                                        visible: card-ta.has-hover || rm-ta.has-hover;
+                                        background: rm-ta.has-hover ? #e06c6c : #22242c;
+                                        border-width: 1px;
+                                        border-color: #3a3d4a;
+
+                                        Image {
+                                            source: @image-url("../assets/icons/x.svg");
+                                            width: 8px;
+                                            height: 8px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            colorize: #ffffff;
+                                        }
+
+                                        rm-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.shelf-item-remove(card.id); }
                                         }
                                     }
                                 }
@@ -4332,9 +5476,47 @@ export component NotchWindow inherits Window {
                         y: 0px;
                         width: 448px;
                         height: pager-viewport.height;
+                        clip: true;
 
                         VerticalLayout {
+                            width: 100%;
                             spacing: 8px;
+
+                            // ---- LIVE PERFORMANCE STATS (CPU / RAM / GPU / VRAM) ----
+                            // 2x2 grid, placed above the sub-tabs so the metrics stay
+                            // visible on every sub-page and never squeeze into one row.
+                            if root.sys-perf-tiles.length > 0 : VerticalLayout {
+                                height: 118px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    height: 56px;
+                                    spacing: 6px;
+
+                                    if root.sys-perf-tiles.length > 0 : NotchPerfTile {
+                                        horizontal-stretch: 1;
+                                        tile: root.sys-perf-tiles[0];
+                                    }
+                                    if root.sys-perf-tiles.length > 1 : NotchPerfTile {
+                                        horizontal-stretch: 1;
+                                        tile: root.sys-perf-tiles[1];
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: 56px;
+                                    spacing: 6px;
+
+                                    if root.sys-perf-tiles.length > 2 : NotchPerfTile {
+                                        horizontal-stretch: 1;
+                                        tile: root.sys-perf-tiles[2];
+                                    }
+                                    if root.sys-perf-tiles.length > 3 : NotchPerfTile {
+                                        horizontal-stretch: 1;
+                                        tile: root.sys-perf-tiles[3];
+                                    }
+                                }
+                            }
 
                             // Top row: Centered [ Peripherals | Audio | Display ] Tabs (no left title)
                             HorizontalLayout {
@@ -5368,9 +6550,259 @@ export component NotchWindow inherits Window {
                             }
                         }
                     }
+
+                    // ========================================================
+                    // PAGE 6: CLIPBOARD - Searchable text clipboard history
+                    // Click a row to paste into the previous app; copy/remove on hover.
+                    // ========================================================
+                    Rectangle {
+                        x: 2832px;
+                        y: 0px;
+                        width: 448px;
+                        height: pager-viewport.height;
+
+                        VerticalLayout {
+                            spacing: 8px;
+
+                            // Header
+                            HorizontalLayout {
+                                height: 28px;
+                                alignment: space-between;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Image {
+                                        source: @image-url("../assets/icons/clipboard.svg");
+                                        width: 13px;
+                                        height: 13px;
+                                        y: (parent.height - self.height) / 2;
+                                        colorize: #8b909d;
+                                    }
+                                    Text {
+                                        text: "Clipboard";
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: #ffffff;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+                                    Text {
+                                        text: root.clipboard-total + (root.clipboard-total == 1 ? " item" : " items");
+                                        font-size: 10px;
+                                        color: #7a7f8d;
+                                        vertical-alignment: center;
+                                    }
+                                    NotchIconBtn {
+                                        icon: @image-url("../assets/icons/trash-2.svg");
+                                        size: 24px;
+                                        icon-size: 12px;
+                                        ghost: true;
+                                        danger: true;
+                                        disabled: root.clipboard-total == 0;
+                                        clicked => { root.clipboard-clear(); }
+                                    }
+                                }
+                            }
+
+                            // Search field
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 12px;
+                                background: #121318;
+                                border-width: 1px;
+                                border-color: cb-search.has-focus ? #3a4156 : #20222c;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 8px;
+                                    spacing: 7px;
+
+                                    Image {
+                                        source: @image-url("../assets/icons/search.svg");
+                                        width: 12px;
+                                        height: 12px;
+                                        y: (parent.height - self.height) / 2;
+                                        colorize: #7a7f8d;
+                                    }
+
+                                    cb-search := TextInput {
+                                        height: 28px;
+                                        horizontal-stretch: 1;
+                                        text <=> root.clipboard-query;
+                                        font-size: 11px;
+                                        color: #f2f3f5;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        edited => { root.clipboard-query-changed(root.clipboard-query); }
+                                    }
+                                }
+                            }
+
+                            // History list
+                            if root.clipboard-items.length == 0 : Rectangle {
+                                vertical-stretch: 1;
+                                border-radius: 16px;
+                                background: #111216;
+                                Text {
+                                    text: root.clipboard-query != ""
+                                        ? "No matching clipboard items"
+                                        : "Copy some text and it will appear here";
+                                    font-size: 11.5px;
+                                    color: #6b707d;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if root.clipboard-items.length > 0 : Rectangle {
+                                vertical-stretch: 1;
+                                clip: true;
+
+                                cb-flick := Flickable {
+                                    width: 100%;
+                                    height: 100%;
+                                    viewport-width: self.width;
+                                    viewport-height: Math.max(cb-col.preferred-height + 4px, self.height);
+                                    animate viewport-y { duration: 80ms; easing: ease-out; }
+
+                                    TouchArea {
+                                        width: 100%;
+                                        height: parent.viewport-height;
+                                        scroll-event(ev) => {
+                                            if ev.delta-x <= -10px { root.swipe-tab(1, true); return accept; }
+                                            if ev.delta-x >= 10px { root.swipe-tab(-1, true); return accept; }
+                                            if ev.delta-y != 0px {
+                                                let min_y = -Math.max(cb-flick.viewport-height - cb-flick.height, 0px);
+                                                cb-flick.viewport-y = Math.clamp(cb-flick.viewport-y + ev.delta-y * 0.9, min_y, 0px);
+                                                return accept;
+                                            }
+                                            reject
+                                        }
+                                    }
+
+                                    cb-col := VerticalLayout {
+                                        width: cb-flick.width - 4px;
+                                        spacing: 4px;
+
+                                        for item in root.clipboard-items : Rectangle {
+                                            height: 44px;
+                                            border-radius: 12px;
+                                            background: cb-item-ta.has-hover ? #1b1d26 : #121318;
+                                            border-width: 1px;
+                                            border-color: cb-item-ta.has-hover ? #2a2d3a : #1c1e26;
+                                            animate background { duration: 100ms; }
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 72px;
+                                                spacing: 8px;
+                                                alignment: start;
+
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    padding-top: 6px;
+                                                    padding-bottom: 6px;
+
+                                                    Text {
+                                                        text: item.preview;
+                                                        font-size: 11px;
+                                                        font-weight: 500;
+                                                        color: #e4e6ec;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Text {
+                                                        text: item.meta;
+                                                        font-size: 9px;
+                                                        color: #7a7f8d;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            cb-item-ta := TouchArea {
+                                                width: 100%;
+                                                height: 100%;
+                                                mouse-cursor: pointer;
+                                                clicked => { root.clipboard-item-paste(item.id); }
+                                            }
+
+                                            if cb-item-ta.has-hover : HorizontalLayout {
+                                                x: parent.width - self.width - 8px;
+                                                y: (parent.height - self.height) / 2;
+                                                height: 26px;
+                                                spacing: 2px;
+                                                alignment: end;
+
+                                                NotchIconBtn {
+                                                    icon: @image-url("../assets/icons/copy.svg");
+                                                    size: 24px;
+                                                    icon-size: 12px;
+                                                    circular: true;
+                                                    ghost: true;
+                                                    clicked => { root.clipboard-item-copy(item.id); }
+                                                }
+                                                NotchIconBtn {
+                                                    icon: @image-url("../assets/icons/x.svg");
+                                                    size: 24px;
+                                                    icon-size: 11px;
+                                                    circular: true;
+                                                    ghost: true;
+                                                    danger: true;
+                                                    clicked => { root.clipboard-item-remove(item.id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             } // end Expanded VerticalLayout
+
+            // Drop-to-Library overlay when dragging files over the expanded pill.
+            // Hidden for image drags so the OCR drop pill in the Library header
+            // stays visible and reachable.
+            if root.drag-trash-visible && root.drag-over-shelf && !root.image-drag-active : Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                border-radius: 26px;
+                background: #0a1424e8;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: center;
+
+                    Image {
+                        source: @image-url("../assets/icons/folder-plus.svg");
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        colorize: #9ec1ff;
+                    }
+                    Text {
+                        text: root.shelf-has-items
+                            ? "Drop to add to Library (" + root.shelf-count + ")"
+                            : "Drop to add to Library";
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: #ffffff;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         } // end Expanded centered container
     }
 
@@ -5486,7 +6918,7 @@ export component NotchWindow inherits Window {
     // Compact pill (332px): right-pad(16) + clock(36) + gap(6) + vol-center(11) = 69px from right -> x = pill.x + 263px - 17px
     // ============================================================
     if root.compact-vol-open && !root.expanded && !root.hidden : Rectangle {
-        x: pill.x + 246px;
+        x: pill.x + pill.width - 86px;
         y: pill.y + pill.height + 6px;
         width: 34px;
         height: 108px;
@@ -5567,6 +6999,112 @@ export component NotchWindow inherits Window {
                 ghost: true;
                 x: (parent.width - self.width) / 2;
                 clicked => { root.music-mute-toggle(); }
+            }
+        }
+    }
+
+    // ============================================================
+    // COMPACT AI USAGE POPOVER (Matches AI Monitor Limits Dropdown)
+    // ============================================================
+    if root.compact-ai-usage-open && !root.expanded && !root.hidden && root.compact-ai-group.has_usage : Rectangle {
+        width: 198px;
+        height: (root.compact-ai-group.has_5h && root.compact-ai-group.has_7d) ? 128px : 68px;
+        x: Math.clamp(pill.x, 4px, parent.width - self.width - 4px);
+        y: pill.y + pill.height + 40px;
+        border-radius: 14px;
+        background: #101218;
+        border-width: 1px;
+        border-color: #262b38;
+
+        // Swallow clicks inside the popover itself
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 10px;
+            alignment: center;
+
+            // Row 1: Session limit (5 hours) — Blue circular ring
+            if root.compact-ai-group.has_5h || !root.compact-ai-group.has_7d : HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                NotchLargeUsageRing {
+                    percent: root.compact-ai-group.has_5h ? root.compact-ai-group.usage_5h_pct : root.compact-ai-group.usage_pct;
+                    pct-text: root.compact-ai-group.has_5h
+                        ? root.compact-ai-group.usage_5h_num
+                        : (root.compact-ai-group.usage_num != "" ? root.compact-ai-group.usage_num : "0");
+                    ring-color: #38bdf8;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 1px;
+
+                    Text {
+                        text: root.compact-ai-group.has_5h
+                            ? "Session limit (5 hours)"
+                            : (root.compact-ai-group.usage_window != "" ? root.compact-ai-group.usage_window : "Session limit");
+                        font-size: 10px;
+                        font-weight: 500;
+                        color: #9ea3b0;
+                    }
+                    Text {
+                        text: (root.compact-ai-group.has_5h
+                            ? root.compact-ai-group.usage_5h_num
+                            : (root.compact-ai-group.usage_num != "" ? root.compact-ai-group.usage_num : "0")) + "% used";
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        color: #ffffff;
+                    }
+                    if (root.compact-ai-group.has_5h ? root.compact-ai-group.usage_5h_reset : root.compact-ai-group.usage_reset) != "" : Text {
+                        text: root.compact-ai-group.has_5h ? root.compact-ai-group.usage_5h_reset : root.compact-ai-group.usage_reset;
+                        font-size: 9.5px;
+                        font-weight: 500;
+                        color: #7a8090;
+                    }
+                }
+            }
+
+            // Row 2: Weekly limit (7 days) — Blue circular ring
+            if root.compact-ai-group.has_7d : HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                NotchLargeUsageRing {
+                    percent: root.compact-ai-group.usage_7d_pct;
+                    pct-text: root.compact-ai-group.usage_7d_num;
+                    ring-color: #38bdf8;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 1px;
+
+                    Text {
+                        text: "Weekly limit (7 days)";
+                        font-size: 10px;
+                        font-weight: 500;
+                        color: #9ea3b0;
+                    }
+                    Text {
+                        text: root.compact-ai-group.usage_7d_num + "% used";
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        color: #ffffff;
+                    }
+                    if root.compact-ai-group.usage_7d_reset != "" : Text {
+                        text: root.compact-ai-group.usage_7d_reset;
+                        font-size: 9.5px;
+                        font-weight: 500;
+                        color: #7a8090;
+                    }
+                }
             }
         }
     }

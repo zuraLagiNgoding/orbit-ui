@@ -470,6 +470,7 @@ const BLUR_TEX_W: i32 = 320;
 const BLUR_TEX_H: i32 = 180;
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
+#[link(name = "user32")]
 unsafe extern "system" {
     fn PrintWindow(
         hwnd: HWND,

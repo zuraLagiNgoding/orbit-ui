@@ -343,7 +343,7 @@ pub const WIDGET_REGISTRY: &[WidgetCatalogEntry] = &[
         widget_type: WidgetType::AiAgentMonitor,
         type_id: "ai_monitor",
         display_name: "AI Monitor",
-        description: "Live monitoring of active AI coding agents (Claude Code, Codex, Gemini, Aider) with attention alerts.",
+        description: "Live monitoring of active AI coding agents (Claude Code, Codex, Antigravity, Aider) with attention alerts.",
         default_col_span: 2,
         default_row_span: 2,
         min_col_span: 2,
@@ -1093,14 +1093,25 @@ impl AiMonitorWidgetConfig {
     }
 
     pub fn is_provider_enabled(&self, provider_id: &str) -> bool {
-        !self.disabled_providers.iter().any(|p| p.eq_ignore_ascii_case(provider_id))
+        let target = crate::ai_monitor::canonical_provider_id(provider_id);
+        !self
+            .disabled_providers
+            .iter()
+            .any(|p| crate::ai_monitor::canonical_provider_id(p) == target)
     }
 
     pub fn toggle_provider(&mut self, provider_id: &str) -> bool {
-        let pid = provider_id.to_ascii_lowercase();
-        if let Some(pos) = self.disabled_providers.iter().position(|p| p.to_ascii_lowercase() == pid) {
-            self.disabled_providers.remove(pos);
-        } else {
+        let pid = crate::ai_monitor::canonical_provider_id(provider_id);
+        let mut removed = false;
+        self.disabled_providers.retain(|p| {
+            if crate::ai_monitor::canonical_provider_id(p) == pid {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !removed {
             self.disabled_providers.push(pid);
         }
         true

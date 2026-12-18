@@ -2738,11 +2738,65 @@ fn test_ai_agent_monitor_widget_and_service() {
     let providers = ai_monitor::get_available_providers();
     assert!(providers.iter().any(|p| p.id == "claude_code"));
     assert!(providers.iter().any(|p| p.id == "codex"));
-    assert!(providers.iter().any(|p| p.id == "gemini"));
+    assert!(providers.iter().any(|p| p.id == "agy" && p.name == "Antigravity"));
+    assert!(!providers.iter().any(|p| p.id == "gemini"));
     assert!(providers.iter().any(|p| p.id == "aider"));
+    assert!(providers.iter().any(|p| p.id == "hermes"));
     assert!(providers.iter().any(|p| p.id == "custom"));
 
-    // 7. Verify Gemini provider identification (never falsely classified as Claude Code)
+    // 7a. Antigravity CLI (agy) classification: camelCase protojson hook payload
+    // even when running a Gemini or Claude model must resolve to "agy" (not "gemini"/"claude_code").
+    let agy_session_id = format!("agy-sess-{}", std::process::id());
+    ai_monitor::process_incoming_event(serde_json::json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": &agy_session_id,
+        "modelName": "gemini-4-neon-medium",
+        "cwd": "C:\\Projects\\orbit",
+        "toolCall": {
+            "id": "toolu_agy_1",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "cargo test"
+            }
+        }
+    }));
+
+    {
+        let svc = ai_monitor::get_service();
+        let guard = svc.lock().unwrap();
+        let sess = guard.sessions.get(&agy_session_id).expect("agy session registered");
+        assert_eq!(sess.provider_id, "agy");
+        assert_eq!(sess.provider_name, "Antigravity");
+        assert_eq!(sess.status, AgentStatus::Working);
+        assert!(sess.activity.contains("run_command"));
+    }
+
+    // 7b. Hermes Agent classification: a snake_case outbound-webhook payload (which
+    // carries tool_input, so it must NOT be mistaken for Claude Code) resolves to
+    // provider "hermes" and maps pre_tool_call -> Working.
+    let hermes_session_id = format!("hermes-sess-{}", std::process::id());
+    ai_monitor::process_incoming_event(serde_json::json!({
+        "hook_event_name": "pre_tool_call",
+        "tool_name": "terminal",
+        "tool_input": {"command": "cargo test"},
+        "session_id": &hermes_session_id,
+        "cwd": "C:\\Projects\\orbit",
+        "profile": "default",
+        "delivery_id": "test-delivery",
+        "timestamp": "2026-11-26T10:00:00Z"
+    }));
+
+    {
+        let svc = ai_monitor::get_service();
+        let guard = svc.lock().unwrap();
+        let sess = guard.sessions.get(&hermes_session_id).expect("hermes session registered");
+        assert_eq!(sess.provider_id, "hermes");
+        assert_eq!(sess.provider_name, "Hermes");
+        assert_eq!(sess.status, AgentStatus::Working);
+        assert!(sess.activity.contains("terminal"));
+    }
+
+    // 7. Verify legacy "gemini" events map into unified Antigravity ("agy") provider
     let gemini_session_id = format!("gemini-sess-{}", std::process::id());
     ai_monitor::process_incoming_event(serde_json::json!({
         "session_id": &gemini_session_id,
@@ -2755,27 +2809,27 @@ fn test_ai_agent_monitor_widget_and_service() {
     {
         let svc = ai_monitor::get_service();
         let guard = svc.lock().unwrap();
-        let sess = guard.sessions.get(&gemini_session_id).expect("gemini session registered");
-        assert_eq!(sess.provider_id, "gemini");
-        assert_eq!(sess.provider_name, "Gemini");
+        let sess = guard.sessions.get(&gemini_session_id).expect("gemini session registered under agy");
+        assert_eq!(sess.provider_id, "agy");
+        assert_eq!(sess.provider_name, "Antigravity");
         assert_eq!(sess.status, AgentStatus::Working);
         assert!(sess.activity.contains("execute_shell"));
     }
 
-    // 8. Test Provider Disable/Remove & Re-Enable Toggle
+    // 8. Test Provider Disable/Remove & Re-Enable Toggle (using unified "agy" / legacy "gemini")
     assert!(cfg.toggle_ai_monitor_provider(&wid, "gemini"));
     let w_disabled = cfg.find_widget(&wid).unwrap();
-    assert!(!w_disabled.ai_monitor_config.is_provider_enabled("gemini"));
-    assert!(w_disabled.ai_monitor_config.disabled_providers.contains(&"gemini".to_string()));
+    assert!(!w_disabled.ai_monitor_config.is_provider_enabled("agy"));
+    assert!(w_disabled.ai_monitor_config.disabled_providers.contains(&"agy".to_string()));
 
-    // Verify existing Gemini sessions are purged when provider is disabled
+    // Verify existing Antigravity/Gemini sessions are purged when provider is disabled
     {
         let svc = ai_monitor::get_service();
         let guard = svc.lock().unwrap();
-        assert!(guard.sessions.get(&gemini_session_id).is_none(), "gemini session purged on disable");
+        assert!(guard.sessions.get(&gemini_session_id).is_none(), "session purged on disable");
     }
 
-    // While disabled, incoming Gemini events must be ignored
+    // While disabled, incoming Gemini/Antigravity events must be ignored
     ai_monitor::process_incoming_event(serde_json::json!({
         "session_id": &gemini_session_id,
         "provider": "gemini",
@@ -2785,14 +2839,14 @@ fn test_ai_agent_monitor_widget_and_service() {
     {
         let svc = ai_monitor::get_service();
         let guard = svc.lock().unwrap();
-        assert!(guard.sessions.get(&gemini_session_id).is_none(), "incoming gemini event ignored while disabled");
+        assert!(guard.sessions.get(&gemini_session_id).is_none(), "incoming event ignored while disabled");
     }
 
-    // Re-enable Gemini provider
-    assert!(cfg.toggle_ai_monitor_provider(&wid, "gemini"));
+    // Re-enable Antigravity provider
+    assert!(cfg.toggle_ai_monitor_provider(&wid, "agy"));
     let w_enabled = cfg.find_widget(&wid).unwrap();
-    assert!(w_enabled.ai_monitor_config.is_provider_enabled("gemini"));
-    assert!(!w_enabled.ai_monitor_config.disabled_providers.contains(&"gemini".to_string()));
+    assert!(w_enabled.ai_monitor_config.is_provider_enabled("agy"));
+    assert!(!w_enabled.ai_monitor_config.disabled_providers.contains(&"agy".to_string()));
 
     // Events are now accepted again
     ai_monitor::process_incoming_event(serde_json::json!({
@@ -2805,7 +2859,8 @@ fn test_ai_agent_monitor_widget_and_service() {
         let svc = ai_monitor::get_service();
         let guard = svc.lock().unwrap();
         let sess = guard.sessions.get(&gemini_session_id).expect("gemini session re-accepted after re-enabling");
-        assert_eq!(sess.provider_id, "gemini");
+        assert_eq!(sess.provider_id, "agy");
+        assert_eq!(sess.provider_name, "Antigravity");
         assert_eq!(sess.status, AgentStatus::Thinking);
     }
 
@@ -2957,42 +3012,62 @@ fn test_dynamic_notch_timer_and_alarm_engine() {
     use grid_launcher::config::NotchConfig;
     use grid_launcher::notch_quick::{
         QuickInfoEngine, format_alarm_time, format_countdown, format_repeat_days, now_epoch_ms,
-        query_battery_status, stop_alert_sound,
+        query_battery_status, stop_alert_sound, timer_remaining_secs,
     };
 
     let mut cfg = NotchConfig::default();
     let mut engine = QuickInfoEngine::default();
 
-    // 1. Timer start, remaining, pause, resume, reset, cancel
-    engine.start_timer(&mut cfg, 120, "Focus".to_string());
-    assert!(cfg.active_timer.as_ref().unwrap().running);
-    let rem = QuickInfoEngine::timer_remaining_secs(&cfg).unwrap();
+    // 1. Timer start, remaining, pause, resume, reset, cancel (multi-timer API)
+    let focus = engine.start_timer(&mut cfg, 120, "Focus".to_string());
+    assert_eq!(cfg.timers.len(), 1);
+    assert!(cfg.timers[0].running);
+    assert_eq!(cfg.timers[0].id, focus);
+    let rem = timer_remaining_secs(&cfg.timers[0]);
     assert!((118..=120).contains(&rem));
 
-    engine.pause_timer(&mut cfg);
-    assert!(!cfg.active_timer.as_ref().unwrap().running);
-    engine.resume_timer(&mut cfg);
-    assert!(cfg.active_timer.as_ref().unwrap().running);
-    engine.reset_timer(&mut cfg);
-    assert_eq!(QuickInfoEngine::timer_remaining_secs(&cfg), Some(120));
-    engine.cancel_timer(&mut cfg);
+    engine.toggle_timer(&mut cfg, &focus);
+    assert!(!cfg.timers[0].running);
+    engine.toggle_timer(&mut cfg, &focus);
+    assert!(cfg.timers[0].running);
+    engine.reset_timer(&mut cfg, &focus);
+    assert_eq!(timer_remaining_secs(&cfg.timers[0]), 120);
+    engine.cancel_timer(&mut cfg, &focus);
+    assert!(cfg.timers.is_empty());
     assert!(cfg.active_timer.is_none());
 
+    // Concurrent timers stay independent.
+    let first = engine.start_timer(&mut cfg, 90, "First".to_string());
+    let second = engine.start_timer(&mut cfg, 45, "Second".to_string());
+    assert_eq!(cfg.timers.len(), 2);
+    engine.cancel_timer(&mut cfg, &first);
+    assert_eq!(cfg.timers.len(), 1);
+    assert_eq!(cfg.timers[0].id, second);
+    engine.cancel_timer(&mut cfg, &second);
+
     // 2. Startup recovery: timer overdue by 30s -> rings; overdue by 2 hours -> cleared
-    engine.start_timer(&mut cfg, 60, "Short".to_string());
-    cfg.active_timer.as_mut().unwrap().target_epoch_ms = Some(now_epoch_ms().saturating_sub(30_000));
+    let short = engine.start_timer(&mut cfg, 60, "Short".to_string());
+    cfg.timers
+        .iter_mut()
+        .find(|t| t.id == short)
+        .unwrap()
+        .target_epoch_ms = Some(now_epoch_ms().saturating_sub(30_000));
     assert!(engine.recover_on_startup(&mut cfg));
     assert!(engine.ringing.is_some());
     engine.stop_ringing(&mut cfg);
     assert!(engine.ringing.is_none());
+    assert!(cfg.timers.iter().all(|t| t.id != short));
     stop_alert_sound();
 
-    engine.start_timer(&mut cfg, 60, "Stale".to_string());
-    cfg.active_timer.as_mut().unwrap().target_epoch_ms =
-        Some(now_epoch_ms().saturating_sub(7_200_000));
+    let stale = engine.start_timer(&mut cfg, 60, "Stale".to_string());
+    cfg.timers
+        .iter_mut()
+        .find(|t| t.id == stale)
+        .unwrap()
+        .target_epoch_ms = Some(now_epoch_ms().saturating_sub(7_200_000));
     assert!(engine.recover_on_startup(&mut cfg));
     assert!(engine.ringing.is_none());
-    assert!(cfg.active_timer.is_none());
+    assert!(cfg.timers.iter().all(|t| t.id != stale));
 
     // 3. Alarms CRUD & formatting
     let id = engine.add_alarm(&mut cfg, 8, 30, "Standup".to_string(), vec![1, 2, 3, 4, 5], None);

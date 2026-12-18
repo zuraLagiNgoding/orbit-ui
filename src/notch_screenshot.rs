@@ -320,9 +320,12 @@ fn capture_and_save(rc: RECT, custom_dir: &str) -> ScreenshotResult {
         w as u32,
         h as u32,
         hash,
-        Some(square_thumb),
+        Some(square_thumb.clone()),
         false,
     );
+    // Orbit captures must also show up in the Library shelf (same as external/
+    // clipboard captures), otherwise clicking capture appears to do nothing.
+    crate::notch_shelf::add_path_with_thumb(path.clone(), Some(square_thumb));
 
     ScreenshotResult {
         id: 0,
@@ -1064,7 +1067,10 @@ pub fn record_history_entry(
     g.thumb_cache.retain(|k, _| active_ids.contains(k));
 
     g.history_seq = g.history_seq.wrapping_add(1);
+    let mut shelf_add: Option<(PathBuf, Option<Arc<ScreenshotPreview>>)> = None;
     if notify_activity {
+        let preview = g.thumb_cache.get(&id).cloned();
+        shelf_add = Some((path.clone(), preview.clone()));
         g.seq = g.seq.wrapping_add(1);
         g.latest = Some(ScreenshotResult {
             id: g.seq,
@@ -1073,7 +1079,7 @@ pub fn record_history_entry(
             file_path: Some(path),
             full_width: width,
             full_height: height,
-            preview: g.thumb_cache.get(&id).cloned(),
+            preview,
             captured_at: Instant::now(),
             copied_feedback: false,
         });
@@ -1083,6 +1089,9 @@ pub fn record_history_entry(
     let snapshot = g.history.clone();
     drop(g);
     save_history_entries(&snapshot);
+    if let Some((shelf_path, shelf_thumb)) = shelf_add {
+        crate::notch_shelf::add_path_with_thumb(shelf_path, shelf_thumb);
+    }
 }
 
 fn load_history_entries() -> Vec<ScreenshotHistoryEntry> {
@@ -1240,7 +1249,7 @@ pub fn square_crop_thumbnail(rgba: &[u8], src_w: u32, src_h: u32, size: u32) -> 
     }
 }
 
-fn decode_square_thumbnail_from_file(path: &Path) -> Option<ScreenshotPreview> {
+pub(crate) fn decode_square_thumbnail_from_file(path: &Path) -> Option<ScreenshotPreview> {
     if !path.exists() {
         return None;
     }

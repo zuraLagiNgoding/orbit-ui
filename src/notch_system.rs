@@ -19,7 +19,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
+    SetupDiGetDevicePropertyW,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_Class, DEVPKEY_Device_ContainerId,
@@ -855,6 +856,25 @@ fn read_devprop_guid(
     None
 }
 
+/// Well-known ContainerId reported by Windows for phantom/virtual composite
+/// devices that are not tied to real hardware.
+const INVALID_CONTAINER_ID: u128 = 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000;
+
+fn read_device_instance_id(
+    hdev: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    info: &SP_DEVINFO_DATA,
+) -> String {
+    unsafe {
+        let mut buf = vec![0u16; 512];
+        let mut req = 0u32;
+        if SetupDiGetDeviceInstanceIdW(hdev, info, Some(&mut buf), Some(&mut req)).is_ok() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return String::from_utf16_lossy(&buf[..len]);
+        }
+    }
+    String::new()
+}
+
 fn is_generic_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     low == "hid-compliant mouse"
@@ -891,8 +911,10 @@ fn classify_peripheral(class_name: &str, name: &str) -> Option<&'static str> {
     if cls == "keyboard" {
         return Some("keyboard");
     }
-    if low.contains("controller")
-        || low.contains("gamepad")
+    // Only classify real controllers here. Generic composite interfaces such as
+    // "HID-compliant system controller" belong to keyboards/mice dongles and must
+    // not turn the whole container into a gamepad.
+    let controller_name = low.contains("gamepad")
         || low.contains("joystick")
         || low.contains("dualsense")
         || low.contains("dualshock")
@@ -901,10 +923,18 @@ fn classify_peripheral(class_name: &str, name: &str) -> Option<&'static str> {
         || low.contains("gamesir")
         || low.contains("flydigi")
         || low.contains("pro controller")
+        || low.contains("wireless controller")
+        || low.contains("game controller")
+        || (low.contains("controller")
+            && !low.contains("system controller")
+            && !low.contains("consumer control"));
+    if controller_name
+        && (cls == "hidclass"
+            || cls == "xboxcomposite"
+            || cls == "bluetooth"
+            || cls == "media")
     {
-        if cls == "hidclass" || cls == "xboxcomposite" || cls == "bluetooth" || cls == "media" {
-            return Some("gamepad");
-        }
+        return Some("gamepad");
     }
     if cls == "bluetooth" {
         if low.contains("mouse")
@@ -1063,7 +1093,9 @@ fn query_compx_vxe_battery() -> Option<i32> {
 /// Enumerates connected Mice, Keyboards, and Joysticks/Gamepads using real USB
 /// `BusReportedDeviceDesc` product names and wireless Bluetooth/XInput/2.4GHz HID battery levels.
 pub fn list_peripherals() -> Vec<PeripheralInfo> {
-    let mut results: Vec<PeripheralInfo> = scan_xinput_gamepads();
+    // Home/System peripheral list intentionally shows only active physical
+    // mouse and keyboard devices (no controllers, virtual or duplicate nodes).
+    let mut results: Vec<PeripheralInfo> = Vec::new();
     let vxe_bat = query_compx_vxe_battery();
     let mut container_battery: HashMap<u128, i32> = HashMap::new();
     let mut container_real_name: HashMap<u128, String> = HashMap::new();
@@ -1095,7 +1127,15 @@ pub fn list_peripherals() -> Vec<PeripheralInfo> {
             }
             idx += 1;
 
-            let container = read_devprop_guid(hdev, &info, &DEVPKEY_Device_ContainerId);
+            let container = read_devprop_guid(hdev, &info, &DEVPKEY_Device_ContainerId)
+                .filter(|&cid| cid != INVALID_CONTAINER_ID);
+            let instance_id = read_device_instance_id(hdev, &info).to_ascii_lowercase();
+            if instance_id.contains("vhidev")
+                || instance_id.starts_with("root\\")
+                || instance_id.contains("synthetic")
+            {
+                continue;
+            }
             let enumerator = read_devprop_string(hdev, &info, &DEVPKEY_Device_EnumeratorName)
                 .unwrap_or_default()
                 .to_ascii_uppercase();
@@ -1141,7 +1181,14 @@ pub fn list_peripherals() -> Vec<PeripheralInfo> {
                 continue;
             }
 
+            let low_name = friendly.to_ascii_lowercase();
+            if low_name.contains("virtual") || low_name.contains("synthetic") {
+                continue;
+            }
             if let Some(kind) = classify_peripheral(&class_name, &friendly) {
+                if kind != "mouse" && kind != "keyboard" {
+                    continue;
+                }
                 let bat = read_devprop_byte(hdev, &info, &DEVPKEY_BLUETOOTH_BATTERY)
                     .filter(|&b| b <= 100)
                     .map(|b| b as i32)
@@ -1207,10 +1254,19 @@ pub fn list_peripherals() -> Vec<PeripheralInfo> {
                     if e.wireless {
                         existing.wireless = true;
                     }
-                    if existing.kind == "keyboard" && low.contains("mouse") {
+                    // A composite dongle can expose both keyboard and mouse
+                    // interfaces under one container. Prefer mouse unless the
+                    // product name explicitly says keyboard, so the same physical
+                    // device is never listed twice as two keyboards.
+                    if existing.kind == "gamepad" && resolved_kind != "gamepad" {
+                        existing.kind = resolved_kind.to_string();
+                        existing.id = format!("{resolved_kind}-{cid:x}");
+                    } else if existing.kind == "keyboard"
+                        && resolved_kind == "mouse"
+                        && !low.contains("keyboard")
+                    {
                         existing.kind = "mouse".to_string();
-                    } else if existing.kind == "mouse" && resolved_kind == "keyboard" && !low.contains("mouse") {
-                        existing.kind = "keyboard".to_string();
+                        existing.id = format!("mouse-{cid:x}");
                     }
                 })
                 .or_insert_with(|| PeripheralInfo {
@@ -1245,6 +1301,9 @@ pub fn list_peripherals() -> Vec<PeripheralInfo> {
         .collect();
 
     for mut p in all_p {
+        if p.kind != "mouse" && p.kind != "keyboard" {
+            continue;
+        }
         if is_generic_name(&p.name) && named_kinds.contains(&p.kind) {
             continue;
         }
@@ -1443,7 +1502,9 @@ pub fn set_display_brightness(target_index: i32, percent: i32) {
                         .as_bool()
                     {
                         let target = min_b + ((max_b.saturating_sub(min_b)) as f32 * clamped).round() as u32;
-                        let _ = (dx.set_bright)(pm.h_physical_monitor, target);
+                        if (dx.set_bright)(pm.h_physical_monitor, target).as_bool() {
+                            crate::notch_hud::publish_brightness(percent.clamp(0, 100));
+                        }
                     }
                 }
                 global_idx += 1;

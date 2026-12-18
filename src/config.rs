@@ -357,6 +357,8 @@ pub struct LauncherConfig {
     pub active_columns: i32,
     #[serde(skip)]
     pub active_screen_w: i32,
+    #[serde(skip)]
+    pub synced_workspace_id: String,
 }
 
 /// Screen edge the persistent dock is attached to.
@@ -447,6 +449,9 @@ pub struct NotchAlarmRecord {
 /// Persistent countdown timer recovery state for Orbit Dynamic Notch.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct NotchTimerRecord {
+    /// Stable identifier used by the UI to control a specific timer.
+    #[serde(default)]
+    pub id: String,
     #[serde(default)]
     pub label: String,
     /// Original configured duration in seconds.
@@ -483,8 +488,12 @@ pub struct NotchConfig {
     pub sound_path: String,
     #[serde(default)]
     pub alarms: Vec<NotchAlarmRecord>,
+    /// Legacy single timer slot (migrated into `timers` on startup).
     #[serde(default)]
     pub active_timer: Option<NotchTimerRecord>,
+    /// All running / paused / finished countdown timers (newest last).
+    #[serde(default)]
+    pub timers: Vec<NotchTimerRecord>,
     #[serde(flatten)]
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
@@ -500,6 +509,7 @@ impl Default for NotchConfig {
             sound_path: String::new(),
             alarms: Vec::new(),
             active_timer: None,
+            timers: Vec::new(),
             extra: std::collections::HashMap::new(),
         }
     }
@@ -841,6 +851,21 @@ pub fn config_backup_path() -> Option<PathBuf> {
     crate::cache::data_dir().map(|d| d.join("config.json.bak"))
 }
 
+pub fn config_startup_backup_path() -> Option<PathBuf> {
+    crate::cache::data_dir().map(|d| d.join("config.json.startup.bak"))
+}
+
+fn is_persistence_disabled() -> bool {
+    std::env::var("ORBIT_DISABLE_PERSISTENCE").is_ok()
+        || std::env::var("ORBIT_TEST_MODE").is_ok()
+        || std::env::current_exe()
+            .map(|e| {
+                let s = e.to_string_lossy().to_ascii_lowercase();
+                s.contains("deps") || s.contains("test")
+            })
+            .unwrap_or(false)
+}
+
 fn salvage_launcher_config(val: serde_json::Value) -> LauncherConfig {
     let mut cfg = LauncherConfig::default();
     let obj = match val.as_object() {
@@ -983,9 +1008,15 @@ pub fn load() -> LauncherConfig {
         if let Ok(text) = fs::read_to_string(&path) {
             match serde_json::from_str::<LauncherConfig>(&text) {
                 Ok(mut cfg) => {
-                    // Always back up the valid configuration before any migration
-                    if let Some(bak) = config_backup_path() {
-                        let _ = fs::copy(&path, bak);
+                    // Always back up the valid configuration before any migration, and keep a
+                    // once-per-launch snapshot that survives multiple in-session saves.
+                    if !is_persistence_disabled() {
+                        if let Some(bak) = config_backup_path() {
+                            let _ = fs::copy(&path, bak);
+                        }
+                        if let Some(startup_bak) = config_startup_backup_path() {
+                            let _ = fs::copy(&path, startup_bak);
+                        }
                     }
                     let migrated = cfg.workspaces.is_empty() || cfg.version < CONFIG_VERSION;
                     cfg.post_deserialize();
@@ -1061,15 +1092,7 @@ pub fn save(cfg: &LauncherConfig) {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Never overwrite actual user configuration when running tests or test harnesses
-    if std::env::var("ORBIT_DISABLE_PERSISTENCE").is_ok()
-        || std::env::var("ORBIT_TEST_MODE").is_ok()
-        || std::env::current_exe()
-            .map(|e| {
-                let s = e.to_string_lossy().to_ascii_lowercase();
-                s.contains("deps") || s.contains("test")
-            })
-            .unwrap_or(false)
-    {
+    if is_persistence_disabled() {
         return;
     }
 
@@ -1213,7 +1236,8 @@ impl LauncherConfig {
             self.grid_order = ws.grid_order.clone();
             self.widgets = ws.widgets.clone();
             self.workspaces.push(ws);
-            self.active_workspace_id = default_id;
+            self.active_workspace_id = default_id.clone();
+            self.synced_workspace_id = default_id;
         } else {
             for ws in &mut self.workspaces {
                 if ws.id.trim().is_empty() {
@@ -1278,6 +1302,17 @@ impl LauncherConfig {
 
     fn sync_fields_to_active_workspace(&mut self) {
         self.ensure_workspaces_initialized();
+        if !self.synced_workspace_id.is_empty()
+            && self.synced_workspace_id != self.active_workspace_id
+        {
+            crate::log!(
+                "config: prevented workspace overwrite: active='{}' != synced='{}'",
+                self.active_workspace_id,
+                self.synced_workspace_id
+            );
+            self.load_fields_from_active_workspace();
+            return;
+        }
         let cols = self.effective_columns();
         let screen_w = self.effective_screen_w();
         let active_id = self.active_workspace_id.clone();
@@ -1293,6 +1328,7 @@ impl LauncherConfig {
             self.order = ws.order.clone();
             self.widgets = ws.widgets.clone();
             self.grid_order = ws.grid_order.clone();
+            self.synced_workspace_id = active_id;
         }
     }
 
@@ -1305,6 +1341,20 @@ impl LauncherConfig {
             self.order = ws.order.clone();
             self.widgets = ws.widgets.clone();
             self.grid_order = ws.grid_order.clone();
+            self.synced_workspace_id = active_id;
+        }
+    }
+
+    /// Selects the first (leftmost) workspace on startup without saving to disk,
+    /// reloading mirror fields so stale data from the previously active workspace
+    /// can never overwrite the first workspace.
+    pub fn select_first_workspace_on_startup(&mut self) {
+        self.ensure_workspaces_initialized();
+        if let Some(first_id) = self.workspaces.first().map(|w| w.id.clone()) {
+            if self.active_workspace_id != first_id || self.synced_workspace_id != first_id {
+                self.active_workspace_id = first_id;
+                self.load_fields_from_active_workspace();
+            }
         }
     }
 
@@ -3643,6 +3693,7 @@ fn seed_initial() -> LauncherConfig {
         extra: std::collections::HashMap::new(),
         active_columns: 0,
         active_screen_w: 0,
+        synced_workspace_id: String::new(),
     };
     cfg.ensure_consistency();
     save(&cfg);
@@ -3665,4 +3716,91 @@ fn step_font_weight(current: i32, delta: i32) -> i32 {
     let step = if delta.abs() >= 50 { delta.signum() } else { delta };
     let new_idx = (idx as i32 + step).clamp(0, (weights.len() - 1) as i32) as usize;
     weights[new_idx]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_app(id: &str, name: &str, target: &str) -> AppRecord {
+        AppRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            target: target.to_string(),
+            arguments: String::new(),
+            working_dir: String::new(),
+            icon_file: None,
+            full_bleed: false,
+            group_id: None,
+            grid_col: 0,
+            grid_row: 0,
+            extra: std::collections::HashMap::new(),
+        }
+    }
+
+    fn two_workspace_config_on_gaming() -> LauncherConfig {
+        let app_a = sample_app("app-home", "App Home", "C:\\Windows\\notepad.exe");
+        let app_b = sample_app("app-gaming", "App Gaming", "C:\\Windows\\calc.exe");
+        let mut cfg = LauncherConfig {
+            version: CONFIG_VERSION,
+            workspaces: vec![
+                WorkspaceRecord {
+                    id: "ws-home".to_string(),
+                    name: "Home".to_string(),
+                    apps: vec![app_a],
+                    groups: Vec::new(),
+                    order: vec!["app:app-home".to_string()],
+                    widgets: Vec::new(),
+                    grid_order: vec!["app:app-home".to_string()],
+                    extra: std::collections::HashMap::new(),
+                },
+                WorkspaceRecord {
+                    id: "ws-gaming".to_string(),
+                    name: "Gaming".to_string(),
+                    apps: vec![app_b],
+                    groups: Vec::new(),
+                    order: vec!["app:app-gaming".to_string()],
+                    widgets: Vec::new(),
+                    grid_order: vec!["app:app-gaming".to_string()],
+                    extra: std::collections::HashMap::new(),
+                },
+            ],
+            active_workspace_id: "ws-gaming".to_string(),
+            ..Default::default()
+        };
+        cfg.post_deserialize();
+        cfg
+    }
+
+    #[test]
+    fn startup_switch_preserves_distinct_home_and_gaming_workspaces() {
+        let mut cfg = two_workspace_config_on_gaming();
+        cfg.select_first_workspace_on_startup();
+        assert_eq!(cfg.active_workspace_id, "ws-home");
+        assert_eq!(cfg.apps.len(), 1);
+        assert_eq!(cfg.apps[0].id, "app-home");
+
+        assert!(cfg.switch_workspace("ws-gaming"));
+        assert_eq!(cfg.apps[0].id, "app-gaming");
+
+        assert!(cfg.switch_workspace("ws-home"));
+        assert_eq!(cfg.apps[0].id, "app-home");
+        assert_eq!(cfg.workspaces[0].apps[0].id, "app-home");
+        assert_eq!(cfg.workspaces[1].apps[0].id, "app-gaming");
+    }
+
+    #[test]
+    fn direct_active_workspace_id_mutation_does_not_overwrite_target_workspace() {
+        let mut cfg = two_workspace_config_on_gaming();
+        assert_eq!(cfg.synced_workspace_id, "ws-gaming");
+
+        // Simulate stale caller changing active_workspace_id without reloading mirror fields
+        cfg.active_workspace_id = "ws-home".to_string();
+        cfg.ensure_consistency();
+
+        assert_eq!(cfg.apps.len(), 1);
+        assert_eq!(cfg.apps[0].id, "app-home");
+        assert_eq!(cfg.workspaces[0].apps[0].id, "app-home");
+        assert_eq!(cfg.workspaces[1].apps[0].id, "app-gaming");
+    }
 }

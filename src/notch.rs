@@ -11,11 +11,15 @@
 
 use std::time::{Duration, Instant};
 
-use crate::ai_monitor::{self, AgentStatus};
+use crate::ai_monitor::{self, AgentStatus, AiNotchNotification, AiNotificationKind};
 use crate::config::NotchConfig;
 use crate::music::MediaTrackInfo;
+use crate::notch_hud::{HudEvent, HudKind};
 use crate::notch_quick::QuickInfoEngine;
 use crate::notch_screenshot;
+
+/// How long a system HUD toast (volume / mute / brightness) stays visible.
+const HUD_TOAST_DURATION: Duration = Duration::from_millis(1800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NotchPriority {
@@ -35,6 +39,7 @@ pub enum NotchTab {
     Ai,
     Quick,
     System,
+    Clipboard,
 }
 
 impl NotchTab {
@@ -46,6 +51,7 @@ impl NotchTab {
             NotchTab::Ai => "ai",
             NotchTab::Quick => "quick",
             NotchTab::System => "system",
+            NotchTab::Clipboard => "clipboard",
         }
     }
 
@@ -56,6 +62,7 @@ impl NotchTab {
             "ai" => NotchTab::Ai,
             "quick" | "alarm" => NotchTab::Quick,
             "system" => NotchTab::System,
+            "clipboard" => NotchTab::Clipboard,
             _ => NotchTab::Home,
         }
     }
@@ -68,16 +75,18 @@ impl NotchTab {
             NotchTab::Ai => 3,
             NotchTab::Quick => 4,
             NotchTab::System => 5,
+            NotchTab::Clipboard => 6,
         }
     }
 
     pub fn from_index(idx: i32) -> Self {
-        match idx.clamp(0, 5) {
+        match idx.clamp(0, 6) {
             1 => NotchTab::Screenshot,
             2 => NotchTab::Music,
             3 => NotchTab::Ai,
             4 => NotchTab::Quick,
             5 => NotchTab::System,
+            6 => NotchTab::Clipboard,
             _ => NotchTab::Home,
         }
     }
@@ -92,6 +101,20 @@ pub enum NotchVisualMode {
     Attention,
 }
 
+#[derive(Clone, Debug)]
+pub struct ActiveAiToast {
+    pub notification: AiNotchNotification,
+    pub until: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveHud {
+    pub kind: HudKind,
+    pub percent: i32,
+    pub muted: bool,
+    pub until: Instant,
+}
+
 pub struct NotchController {
     pub quick: QuickInfoEngine,
     pub hidden: bool,
@@ -102,7 +125,10 @@ pub struct NotchController {
     pub show_lyrics: bool,
     pub compact_vol_open: bool,
     pub compact_shot_menu_open: bool,
+    pub compact_ai_usage_open: bool,
     pub track_toast_until: Option<Instant>,
+    pub ai_toast: Option<ActiveAiToast>,
+    pub hud: Option<ActiveHud>,
     pub greeting_until: Option<Instant>,
     pub hover_left_at: Option<Instant>,
     pub suppress_hover_until_leave: bool,
@@ -132,7 +158,10 @@ impl Default for NotchController {
             show_lyrics: false,
             compact_vol_open: false,
             compact_shot_menu_open: false,
+            compact_ai_usage_open: false,
             track_toast_until: None,
+            ai_toast: None,
+            hud: None,
             greeting_until: Some(Instant::now() + Duration::from_millis(4000)),
             hover_left_at: None,
             suppress_hover_until_leave: false,
@@ -156,7 +185,9 @@ impl NotchController {
         self.pinned_open = true;
         self.compact_vol_open = false;
         self.compact_shot_menu_open = false;
+        self.compact_ai_usage_open = false;
         self.track_toast_until = None;
+        self.ai_toast = None;
         self.greeting_until = None;
         self.suppress_hover_until_leave = false;
         self.force_collapsed_until = None;
@@ -165,23 +196,26 @@ impl NotchController {
     /// Slides to the next (+1) or previous (-1) page.
     /// Applies a short cooldown for touchpad horizontal scroll gestures so one
     /// swipe advances cleanly by a single page.
-    pub fn step_tab(&mut self, delta: i32, from_scroll: bool) {
+    pub fn step_tab(&mut self, delta: i32, from_scroll: bool) -> bool {
         if delta == 0 {
-            return;
+            return false;
         }
         let now = Instant::now();
         if from_scroll {
             if let Some(prev) = self.last_swipe_at {
                 if now.duration_since(prev) < Duration::from_millis(280) {
-                    return;
+                    return false;
                 }
             }
         }
         self.last_swipe_at = Some(now);
         let cur = self.active_tab.to_index();
-        let next = (cur + delta).clamp(0, 5);
+        let next = (cur + delta).clamp(0, 6);
         if next != cur {
             self.select_tab(NotchTab::from_index(next));
+            true
+        } else {
+            false
         }
     }
 
@@ -242,7 +276,9 @@ impl NotchController {
         self.hovered = false;
         self.compact_vol_open = false;
         self.compact_shot_menu_open = false;
+        self.compact_ai_usage_open = false;
         self.transient_until = None;
+        self.ai_toast = None;
         self.hover_left_at = None;
         self.suppress_hover_until_leave = true;
         self.force_collapsed_until = Some(Instant::now() + Duration::from_millis(650));
@@ -264,6 +300,9 @@ impl NotchController {
                 self.hidden = true;
                 self.pinned_open = false;
                 self.hovered = false;
+                self.compact_vol_open = false;
+                self.compact_shot_menu_open = false;
+                self.compact_ai_usage_open = false;
                 self.transient_until = None;
                 self.hover_left_at = None;
                 self.suppress_hover_until_leave = true;
@@ -272,7 +311,9 @@ impl NotchController {
         } else if dir > 0 {
             self.compact_vol_open = false;
             self.compact_shot_menu_open = false;
+            self.compact_ai_usage_open = false;
             self.track_toast_until = None;
+            self.ai_toast = None;
             self.greeting_until = None;
             if self.hidden {
                 self.reveal_from_hidden();
@@ -314,16 +355,21 @@ impl NotchController {
         // 1. Check highest-priority unresolved events
         let has_ringing_alarm = self.quick.ringing.is_some();
 
-        // Check AI attention requests from shared `ai_monitor` service
+        // Check AI attention requests and pending interactive prompts from shared `ai_monitor` service
         let (ai_attention_sig, ai_attention_count) = {
             let svc = ai_monitor::get_service();
             let guard = svc.lock().unwrap();
-            let mut attn_ids: Vec<&str> = guard
+            let mut attn_ids: Vec<String> = guard
                 .sessions
                 .values()
                 .filter(|s| s.needs_attention && s.status != AgentStatus::Completed)
-                .map(|s| s.id.as_str())
+                .map(|s| s.id.clone())
                 .collect();
+            for p in &guard.pending_prompts {
+                if !attn_ids.iter().any(|id| id == &p.session_id) {
+                    attn_ids.push(p.id.clone());
+                }
+            }
             attn_ids.sort_unstable();
             let count = attn_ids.len();
             (attn_ids.join(","), count)
@@ -337,18 +383,51 @@ impl NotchController {
             if ai_attention_count == 0 {
                 self.acknowledged_attention_sig.clear();
             } else if !has_ringing_alarm {
-                // New AI attention request: switch to AI tab and expand!
+                // New AI attention / prompt request: switch to AI tab and expand!
                 self.active_tab = NotchTab::Ai;
             }
         }
 
+        // 1b. Route actionable non-attention AI notifications (errors, completions, test confirmations)
+        //     Never show completed AI answers as notifications.
+        let pending_notifs = ai_monitor::take_pending_notifications();
+        for notif in pending_notifs {
+            if notif.kind != AiNotificationKind::Attention && !self.pinned_open {
+                let dur = match notif.kind {
+                    AiNotificationKind::Error => Duration::from_secs(6),
+                    _ => Duration::from_millis(4500),
+                };
+                self.hidden = false;
+                self.greeting_until = None;
+                self.ai_toast = Some(ActiveAiToast {
+                    notification: notif,
+                    until: now + dur,
+                });
+            }
+        }
+
+        if let Some(ref mut toast) = self.ai_toast {
+            if self.pinned_open || has_ringing_alarm {
+                self.ai_toast = None;
+            } else if self.cursor_over_notch {
+                let min_keep = now + Duration::from_millis(850);
+                if toast.until < min_keep {
+                    toast.until = min_keep;
+                }
+            } else if now >= toast.until {
+                self.ai_toast = None;
+            }
+        }
+
         if has_ringing_alarm {
+            self.hud = None;
             self.hidden = false;
             self.active_tab = NotchTab::Quick;
             return (NotchVisualMode::Attention, config_dirty);
         }
 
         if unresolved_ai_attention {
+            self.hud = None;
             self.hidden = false;
             if !self.pinned_open {
                 self.active_tab = NotchTab::Ai;
@@ -356,7 +435,19 @@ impl NotchController {
             return (NotchVisualMode::Attention, config_dirty);
         }
 
-        // 2. Check Screenshot activity (Priority 3)
+        // 2. Check Screenshot / File Shelf drop activity (Priority 3)
+        if crate::notch_shelf::take_just_dropped() {
+            self.hidden = false;
+            if self.pinned_open {
+                self.active_tab = NotchTab::Screenshot;
+            } else {
+                self.trigger_transient(
+                    NotchPriority::Screenshot,
+                    NotchTab::Screenshot,
+                    Duration::from_secs(6),
+                );
+            }
+        }
         if let Some(shot) = notch_screenshot::latest_result() {
             if shot.id != self.last_screenshot_id && shot.id > 0 {
                 self.last_screenshot_id = shot.id;
@@ -408,7 +499,17 @@ impl NotchController {
             }
         }
 
+        // Expire active system HUD (volume / mute / brightness) toast
+        self.expire_hud(now);
+
+        // Always consume incoming system HUD events so stale ones never replay later
+        let incoming_hud = crate::notch_hud::take_pending();
+        if let Some(ev) = incoming_hud {
+            self.apply_hud_event_at(ev, now);
+        }
+
         if self.hidden {
+            self.hud = None;
             return (NotchVisualMode::Hidden, config_dirty);
         }
 
@@ -426,14 +527,44 @@ impl NotchController {
         // Prev/Play-Pause/Next music) work directly from the minimized pill.
         // Expanding is triggered intentionally via Swipe Down or Activity/Attention events.
         if self.pinned_open {
+            self.hud = None;
             return (NotchVisualMode::Expanded, config_dirty);
         }
 
         if self.transient_until.is_some() {
+            self.hud = None;
             return (NotchVisualMode::Activity, config_dirty);
         }
 
         (NotchVisualMode::Compact, config_dirty)
+    }
+
+    fn expire_hud(&mut self, now: Instant) {
+        if let Some(hud) = self.hud {
+            if now >= hud.until {
+                self.hud = None;
+            }
+        }
+    }
+
+    fn apply_hud_event_at(&mut self, event: HudEvent, now: Instant) {
+        if self.pinned_open
+            || self.hidden
+            || self.quick.ringing.is_some()
+            || self.transient_until.is_some()
+            || self.ai_toast.is_some()
+        {
+            return;
+        }
+        self.hud = Some(ActiveHud {
+            kind: event.kind,
+            percent: event.percent,
+            muted: event.muted,
+            until: now + HUD_TOAST_DURATION,
+        });
+        // HUD temporarily takes over the compact banner slot
+        self.track_toast_until = None;
+        self.greeting_until = None;
     }
 
     pub fn acknowledge_ai_attention(&mut self) {
@@ -447,13 +578,44 @@ impl NotchController {
         }
         self.transient_priority = priority;
         self.transient_until = Some(Instant::now() + dur);
+        self.hud = None;
         if !self.pinned_open && !self.hovered {
             self.active_tab = tab;
         }
     }
 
+    pub fn hud_active(&self) -> bool {
+        self.hud.is_some()
+            && !self.pinned_open
+            && !self.hidden
+            && self.quick.ringing.is_none()
+            && self.transient_until.is_none()
+            && self.ai_toast.is_none()
+    }
+
     pub fn track_toast_active(&self) -> bool {
-        self.track_toast_until.is_some() && !self.pinned_open && self.quick.ringing.is_none()
+        self.track_toast_until.is_some()
+            && !self.pinned_open
+            && self.quick.ringing.is_none()
+            && !self.hud_active()
+    }
+
+    pub fn ai_toast_active(&self) -> bool {
+        self.ai_toast.is_some()
+            && !self.pinned_open
+            && self.quick.ringing.is_none()
+            && self.hud.is_none()
+    }
+
+    pub fn dismiss_ai_toast(&mut self) {
+        self.ai_toast = None;
+    }
+
+    pub fn open_ai_toast(&mut self) -> Option<String> {
+        let prompt_id = self.ai_toast.as_ref().and_then(|t| t.notification.prompt_id.clone());
+        self.ai_toast = None;
+        self.select_tab(NotchTab::Ai);
+        prompt_id
     }
 
     pub fn greeting_active(&self) -> bool {
@@ -461,7 +623,9 @@ impl NotchController {
             && !self.pinned_open
             && !self.hidden
             && self.quick.ringing.is_none()
+            && !self.hud_active()
             && !self.track_toast_active()
+            && !self.ai_toast_active()
     }
 
     /// True while the startup greeting content should be fully visible; turns false ~320ms
@@ -479,7 +643,15 @@ impl NotchController {
     }
 
     pub fn compact_pill_width(&self) -> i32 {
-        if self.track_toast_active() || self.greeting_active() {
+        self.compact_pill_width_with_context(false, false)
+    }
+
+    pub fn compact_pill_width_with_context(&self, _has_media: bool, _has_compact_ai: bool) -> i32 {
+        if self.hud_active()
+            || self.track_toast_active()
+            || self.greeting_active()
+            || self.ai_toast_active()
+        {
             348
         } else {
             332
@@ -487,7 +659,11 @@ impl NotchController {
     }
 
     pub fn compact_pill_height(&self, has_media: bool) -> i32 {
-        if (self.track_toast_active() && has_media) || self.greeting_active() {
+        if self.hud_active()
+            || (self.track_toast_active() && has_media)
+            || self.greeting_active()
+            || self.ai_toast_active()
+        {
             66
         } else if self.show_lyrics && has_media && self.quick.ringing.is_none() {
             78
@@ -498,10 +674,10 @@ impl NotchController {
 
     pub fn expanded_pill_height(&self, mode: NotchVisualMode, has_screenshot_history: bool) -> i32 {
         let h = match self.active_tab {
-            NotchTab::Home => 248,
+            NotchTab::Home => 280,
             NotchTab::Screenshot => {
                 if has_screenshot_history {
-                    212
+                    224
                 } else {
                     164
                 }
@@ -514,8 +690,9 @@ impl NotchController {
                 }
             }
             NotchTab::Ai => 276,
-            NotchTab::Quick => 266,
-            NotchTab::System => 324,
+            NotchTab::Quick => 392,
+            NotchTab::System => 452,
+            NotchTab::Clipboard => 324,
         };
         let extra = if mode == NotchVisualMode::Attention && self.quick.ringing.is_some() {
             54
@@ -528,7 +705,7 @@ impl NotchController {
     /// Computes the logical `(width, height)` for the Dynamic Notch HWND & pill
     /// based on current visual mode, active tab, and content state.
     pub fn desired_logical_size(&self, mode: NotchVisualMode, has_screenshot_history: bool) -> (i32, i32) {
-        self.desired_logical_size_with_media(mode, has_screenshot_history, false, false)
+        self.desired_logical_size_with_media(mode, has_screenshot_history, false, false, false)
     }
 
     pub fn desired_logical_size_with_media(
@@ -537,6 +714,7 @@ impl NotchController {
         has_screenshot_history: bool,
         has_media: bool,
         drag_trash_visible: bool,
+        compact_ai_badge_visible: bool,
     ) -> (i32, i32) {
         // Keep HWND width constant (576px) across BOTH Compact and Expanded states so
         // Expand <-> Compact transitions NEVER change HWND x/width or crop the centered
@@ -545,10 +723,16 @@ impl NotchController {
             NotchVisualMode::Hidden => (124, 12),
             NotchVisualMode::Compact => {
                 let base_h = self.compact_pill_height(has_media);
-                let mut hwnd_h = if self.compact_vol_open {
+                let mut hwnd_h = if self.compact_ai_usage_open {
+                    // Bottom-left badge (6px gap + 28px height) + 6px gap + popover (up to 128px) + 8px margin
+                    base_h + 176
+                } else if self.compact_vol_open {
                     base_h + 118
                 } else if self.compact_shot_menu_open {
                     base_h.max(134)
+                } else if compact_ai_badge_visible {
+                    // Bottom-left badge (6px gap + 28px height) + 6px breathing room for spring overshoot
+                    base_h + 40
                 } else {
                     // +6px transparent bottom breathing room so 1px borders, DPI rounding,
                     // and side-button spring overshoot are never sliced off at the bottom!
@@ -564,5 +748,83 @@ impl NotchController {
                 (576, base_h + 4)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hud_tests {
+    use super::*;
+
+    fn hud_ev(percent: i32, muted: bool) -> HudEvent {
+        HudEvent {
+            seq: 1,
+            kind: HudKind::Volume,
+            percent,
+            muted,
+        }
+    }
+
+    #[test]
+    fn hud_event_opens_compact_banner_and_expires() {
+        let mut ctrl = NotchController::default();
+        ctrl.greeting_until = None;
+        let now = Instant::now();
+
+        ctrl.apply_hud_event_at(hud_ev(40, false), now);
+        assert!(ctrl.hud_active());
+        assert_eq!(ctrl.compact_pill_height(true), 66);
+        assert_eq!(ctrl.compact_pill_height(false), 66);
+        assert_eq!(ctrl.compact_pill_width_with_context(true, false), 348);
+        assert_eq!(ctrl.hud.as_ref().unwrap().percent, 40);
+
+        // Extending with a newer value resets the expiry deadline.
+        let later = now + Duration::from_millis(1200);
+        ctrl.apply_hud_event_at(hud_ev(55, false), later);
+        ctrl.expire_hud(now + Duration::from_millis(2000));
+        assert!(ctrl.hud_active(), "deadline must be refreshed by newer event");
+
+        ctrl.expire_hud(later + HUD_TOAST_DURATION + Duration::from_millis(1));
+        assert!(!ctrl.hud_active());
+        assert_eq!(ctrl.compact_pill_height(true), 34);
+    }
+
+    #[test]
+    fn hud_is_suppressed_when_expanded_pinned_hidden_or_interrupted() {
+        let now = Instant::now();
+
+        let mut pinned = NotchController::default();
+        pinned.pinned_open = true;
+        pinned.apply_hud_event_at(hud_ev(50, false), now);
+        assert!(pinned.hud.is_none());
+
+        let mut hidden = NotchController::default();
+        hidden.hidden = true;
+        hidden.apply_hud_event_at(hud_ev(50, false), now);
+        assert!(hidden.hud.is_none());
+
+        let mut transient = NotchController::default();
+        transient.transient_until = Some(now + Duration::from_secs(3));
+        transient.apply_hud_event_at(hud_ev(50, false), now);
+        assert!(transient.hud.is_none());
+    }
+
+    #[test]
+    fn brightness_hud_is_muted_independent() {
+        let mut ctrl = NotchController::default();
+        ctrl.greeting_until = None;
+        let now = Instant::now();
+        ctrl.apply_hud_event_at(
+            HudEvent {
+                seq: 2,
+                kind: HudKind::Brightness,
+                percent: 70,
+                muted: false,
+            },
+            now,
+        );
+        let hud = ctrl.hud.as_ref().expect("brightness hud");
+        assert_eq!(hud.kind, HudKind::Brightness);
+        assert_eq!(hud.percent, 70);
+        assert!(!hud.muted);
     }
 }
